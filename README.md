@@ -36,7 +36,7 @@
 <p align="center">
   <img src="images/DeDex_Android_Decompiler_Banner.png" alt="DeDex Android Reverse Engineering" width="760" />
 </p>
-
+[![M8ven Score](https://m8ven.ai/badge/mcp/uditrajput-dedex-4spghn?v=cc0d47f3de33cfa665f8eb73a116d438)](https://m8ven.ai/mcp/uditrajput-dedex-4spghn?s=readme)
 ## Overview
 
 **DeDex** is a standalone, pure-Rust Android reverse-engineering, decompilation, and behavioral reverification platform. It runs **without a JVM, Android SDK, or external decompiler tools**, and ships as a fast **CLI (`dedex`)**, **4-Pane Desktop IDE (`dedex-ui`)**, **Stdio MCP Server (`dedex mcp`)**, **Autonomous Triage Agent (`dedex agent`)**, and **Python/Plugin Bridge (`dedex-plugin`)**.
