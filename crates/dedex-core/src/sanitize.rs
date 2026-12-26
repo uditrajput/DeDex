@@ -42,10 +42,19 @@ pub fn sanitize_export_path(root: &Path, untrusted_rel: &str) -> Result<PathBuf>
         }
     }
 
-    // Verify no parent-dir components survived.
+    // Verify no parent-dir components survived and no existing intermediate directory is a symlink.
     for comp in clean.components() {
         if matches!(comp, Component::ParentDir) {
             return Err(DedexError::PathTraversal(untrusted_rel.to_string()));
+        }
+    }
+    let mut probe = PathBuf::from(root);
+    for comp in clean.strip_prefix(root).unwrap_or(&clean).components() {
+        probe.push(comp);
+        if let Ok(meta) = std::fs::symlink_metadata(&probe) {
+            if meta.file_type().is_symlink() {
+                return Err(DedexError::PathTraversal(untrusted_rel.to_string()));
+            }
         }
     }
     Ok(clean)

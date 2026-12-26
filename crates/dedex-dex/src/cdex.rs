@@ -50,7 +50,7 @@ pub struct CdexCodeHeader {
 
 /// Parses a Compact DEX (`cdex`) `code_item` header (including optional preheaders before `off`).
 pub fn parse_cdex_code_item_header(data: &[u8], off: usize) -> Result<CdexCodeHeader> {
-    if off + 4 > data.len() {
+    if off.checked_add(4).is_none_or(|end| end > data.len()) {
         return Err(DedexError::BoundsExceeded {
             context: "CDEX code_item",
             offset: off,

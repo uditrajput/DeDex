@@ -69,11 +69,14 @@ pub fn decode_axml(data: &[u8]) -> Result<ManifestSummary> {
     let mut indent: usize = 0;
     let mut cursor = header_size;
 
-    while cursor + 8 <= total_size {
+    while cursor.checked_add(8).is_some_and(|e| e <= total_size) {
         let chunk_type = read_u16_le(data, cursor)?;
         let chunk_hdr_size = read_u16_le(data, cursor + 2)? as usize;
         let chunk_size = read_u32_le(data, cursor + 4)? as usize;
-        if chunk_size < 8 || cursor + chunk_size > total_size {
+        let Some(chunk_end) = cursor.checked_add(chunk_size) else {
+            break;
+        };
+        if chunk_size < 8 || chunk_end > total_size {
             break;
         }
 
@@ -83,8 +86,8 @@ pub fn decode_axml(data: &[u8]) -> Result<ManifestSummary> {
                 pool = parsed;
             }
             RES_XML_RESOURCE_MAP_TYPE => {
-                let mut off = cursor + chunk_hdr_size.max(8);
-                while off + 4 <= cursor + chunk_size {
+                let mut off = cursor.saturating_add(chunk_hdr_size.max(8));
+                while off.checked_add(4).is_some_and(|e| e <= chunk_end) {
                     if let Ok(id) = read_u32_le(data, off) {
                         res_map.push(id);
                     }
@@ -92,18 +95,18 @@ pub fn decode_axml(data: &[u8]) -> Result<ManifestSummary> {
                 }
             }
             RES_XML_START_ELEMENT_TYPE => {
-                if cursor + 36 <= total_size {
+                if cursor.checked_add(36).is_some_and(|e| e <= total_size) {
                     let elem_name_idx = read_u32_le(data, cursor + 20)?;
                     let attr_start = read_u16_le(data, cursor + 24)? as usize;
                     let attr_size = read_u16_le(data, cursor + 26)? as usize;
                     let attr_count = read_u16_le(data, cursor + 28)? as usize;
                     let elem_name = pool.get(elem_name_idx).unwrap_or("unknown");
 
-                    for _ in 0..indent {
+                    for _ in 0..indent.min(64) {
                         xml.push_str("  ");
                     }
                     xml.push('<');
-                    xml.push_str(elem_name);
+                    xml.push_str(&xml_escape(elem_name));
 
                     let mut comp_name: Option<String> = None;
                     let mut is_exported = false;
@@ -131,7 +134,7 @@ pub fn decode_axml(data: &[u8]) -> Result<ManifestSummary> {
                         let attr_val = format_typed_value(&pool, raw_val_idx, val_type, val_data);
 
                         xml.push(' ');
-                        xml.push_str(attr_name);
+                        xml.push_str(&xml_escape(attr_name));
                         xml.push_str("=\"");
                         xml.push_str(&xml_escape(&attr_val));
                         xml.push('"');
@@ -187,11 +190,11 @@ pub fn decode_axml(data: &[u8]) -> Result<ManifestSummary> {
                 if cursor + 24 <= total_size {
                     let elem_name_idx = read_u32_le(data, cursor + 20)?;
                     let elem_name = pool.get(elem_name_idx).unwrap_or("unknown");
-                    for _ in 0..indent {
+                    for _ in 0..indent.min(64) {
                         xml.push_str("  ");
                     }
                     xml.push_str("</");
-                    xml.push_str(elem_name);
+                    xml.push_str(&xml_escape(elem_name));
                     xml.push_str(">\n");
                 }
             }

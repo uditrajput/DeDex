@@ -81,6 +81,20 @@ pub fn find_dex_xrefs(dex_buffers: &[Vec<u8>], query: &str, max_hits: usize) -> 
                                 }
                             })
                         }
+                        InsnKind::ConstClass { type_idx, .. }
+                        | InsnKind::CheckCast { type_idx, .. }
+                        | InsnKind::NewInstance { type_idx, .. }
+                        | InsnKind::InstanceOf { type_idx, .. }
+                        | InsnKind::NewArray { type_idx, .. }
+                        | InsnKind::FilledNewArray { type_idx, .. } => {
+                            dex.type_desc(*type_idx).ok().and_then(|desc| {
+                                if desc.contains(needle) {
+                                    Some(format!("type {desc}"))
+                                } else {
+                                    None
+                                }
+                            })
+                        }
                         _ => None,
                     };
                     if let Some(detail) = matched {

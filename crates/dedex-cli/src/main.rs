@@ -80,22 +80,35 @@ fn main() -> ExitCode {
     }
 
     let mut positionals: Vec<&str> = Vec::new();
-    let mut skip_next = false;
-    for arg in args.iter().skip(2) {
-        if skip_next {
-            skip_next = false;
+    let mut i = 2usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if matches!(
+            arg,
+            "--class" | "--out" | "--mode" | "--export-cmake" | "--lib" | "--fn"
+        ) {
+            if i + 1 >= args.len() {
+                eprintln!("Missing value for flag '{arg}'");
+                print_usage();
+                return ExitCode::from(2);
+            }
+            i += 2;
             continue;
         }
         if matches!(
-            arg.as_str(),
-            "--class" | "--out" | "--symbol" | "--mode" | "--seed" | "--export-cmake"
+            arg,
+            "--json" | "--fuzzy" | "--apply" | "--compiler-roundtrip"
         ) {
-            skip_next = true;
+            i += 1;
             continue;
         }
-        if !arg.starts_with('-') {
-            positionals.push(arg.as_str());
+        if arg.starts_with('-') {
+            eprintln!("Unknown flag: {arg}");
+            print_usage();
+            return ExitCode::from(2);
         }
+        positionals.push(arg);
+        i += 1;
     }
     let Some(target) = positionals.first().copied() else {
         print_usage();
@@ -135,7 +148,11 @@ fn main() -> ExitCode {
             {
                 Some("fast") => NativeLiftMode::Fast,
                 Some("deep") => NativeLiftMode::Deep,
-                _ => NativeLiftMode::AutoCascade,
+                Some("auto") | None => NativeLiftMode::AutoCascade,
+                Some(other) => {
+                    eprintln!("Invalid --mode '{other}' (expected auto, deep, or fast)");
+                    return ExitCode::from(2);
+                }
             };
             cmd_native(target, lib_filter, fn_filter, export_cmake, mode, as_json)
         }
@@ -436,7 +453,11 @@ fn cmd_verify(target: &str, class_filter: Option<&str>, as_json: bool) -> ExitCo
         AndroidFileKind::Vdex | AndroidFileKind::Odex | AndroidFileKind::Oat => {
             if let Ok(slices) = extract_embedded_dex_slices(bytes) {
                 for s in slices {
-                    dex_buffers.push(bytes[s.offset..s.offset + s.size].to_vec());
+                    if let Some(end) = s.offset.checked_add(s.size) {
+                        if let Some(slice) = bytes.get(s.offset..end) {
+                            dex_buffers.push(slice.to_vec());
+                        }
+                    }
                 }
             }
         }
@@ -499,9 +520,24 @@ fn cmd_learn(subcmd: &str, apply: bool, as_json: bool) -> ExitCode {
                 results.push(res);
             }
             if apply {
-                let _ = std::fs::create_dir_all(".dedex");
-                if let Ok(rules_json) = serde_json::to_string_pretty(&rules) {
-                    let _ = std::fs::write(".dedex/promoted_rules.json", rules_json);
+                if std::fs::symlink_metadata(".dedex").is_ok_and(|m| m.file_type().is_symlink()) {
+                    eprintln!("Refusing to write through symlink '.dedex'");
+                    return ExitCode::from(1);
+                }
+                if let Err(e) = std::fs::create_dir_all(".dedex") {
+                    eprintln!("Failed to create .dedex directory: {e}");
+                    return ExitCode::from(1);
+                }
+                let rules_json = match serde_json::to_string_pretty(&rules) {
+                    Ok(j) => j,
+                    Err(e) => {
+                        eprintln!("Failed to serialize promoted rules: {e}");
+                        return ExitCode::from(1);
+                    }
+                };
+                if let Err(e) = std::fs::write(".dedex/promoted_rules.json", rules_json) {
+                    eprintln!("Failed to write .dedex/promoted_rules.json: {e}");
+                    return ExitCode::from(1);
                 }
             }
             if as_json {
@@ -826,11 +862,24 @@ fn cmd_native(
             let refs: Vec<(&dedex_native::NativeFunctionHir, Option<&str>)> =
                 fns.iter().map(|(f, sig)| (f, sig.as_deref())).collect();
             let proj = emit_cmake_jni_project(lib_name, &refs);
+            let abi_tag = lib_name
+                .split(['/', '\\'])
+                .find(|seg| {
+                    matches!(
+                        *seg,
+                        "arm64-v8a" | "armeabi-v7a" | "x86_64" | "x86" | "riscv64"
+                    )
+                })
+                .unwrap_or("native");
             let lib_dir = if per_lib.len() > 1 {
-                out_dir.join(&c_stem)
+                out_dir.join(format!("{abi_tag}_{c_stem}"))
             } else {
                 out_dir.to_path_buf()
             };
+            if std::fs::symlink_metadata(&lib_dir).is_ok_and(|m| m.file_type().is_symlink()) {
+                eprintln!("Refusing to write through symlink '{}'", lib_dir.display());
+                return ExitCode::from(1);
+            }
             if let Err(e) = std::fs::create_dir_all(&lib_dir)
                 .and_then(|_| std::fs::write(lib_dir.join("jni_stubs.h"), &proj.jni_stubs_h))
                 .and_then(|_| std::fs::write(lib_dir.join(format!("{c_stem}.c")), &proj.source_c))
@@ -953,7 +1002,11 @@ fn cmd_decomp(
         AndroidFileKind::Vdex | AndroidFileKind::Odex | AndroidFileKind::Oat => {
             if let Ok(slices) = extract_embedded_dex_slices(bytes) {
                 for s in slices {
-                    dex_buffers.push(bytes[s.offset..s.offset + s.size].to_vec());
+                    if let Some(end) = s.offset.checked_add(s.size) {
+                        if let Some(slice) = bytes.get(s.offset..end) {
+                            dex_buffers.push(slice.to_vec());
+                        }
+                    }
                 }
             }
         }
@@ -990,19 +1043,30 @@ fn cmd_decomp(
         let mut written = 0usize;
         for cls in &classes {
             let rel = format!("{}.java", cls.java_name.replace('.', "/"));
-            if let Ok(dest) = dedex_core::sanitize_export_path(root, &rel) {
-                if let Some(parent) = dest.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                let mut src = format!("// Class: {}\n", cls.java_name);
-                for m in &cls.methods {
-                    src.push_str(&format!(
-                        "// Tier: {:?} | Verification: {:?}\n{}\n",
-                        m.tier_used, m.verification_status, m.data.code
-                    ));
-                }
-                if std::fs::write(&dest, src).is_ok() {
+            match dedex_core::sanitize_export_path(root, &rel) {
+                Ok(dest) => {
+                    if let Some(parent) = dest.parent() {
+                        if let Err(e) = std::fs::create_dir_all(parent) {
+                            eprintln!("Failed to create {}: {e}", parent.display());
+                            return ExitCode::from(1);
+                        }
+                    }
+                    let mut src = format!("// Class: {}\n", cls.java_name);
+                    for m in &cls.methods {
+                        src.push_str(&format!(
+                            "// Tier: {:?} | Verification: {:?}\n{}\n",
+                            m.tier_used, m.verification_status, m.data.code
+                        ));
+                    }
+                    if let Err(e) = std::fs::write(&dest, src) {
+                        eprintln!("Failed to write {}: {e}", dest.display());
+                        return ExitCode::from(1);
+                    }
                     written += 1;
+                }
+                Err(e) => {
+                    eprintln!("Unsafe export path '{rel}': {e}");
+                    return ExitCode::from(1);
                 }
             }
         }
@@ -1112,16 +1176,20 @@ fn cmd_info(target: &str, as_json: bool) -> ExitCode {
         AndroidFileKind::Vdex | AndroidFileKind::Odex | AndroidFileKind::Oat => {
             if let Ok(slices) = extract_embedded_dex_slices(bytes) {
                 for (idx, s) in slices.into_iter().enumerate() {
-                    if let Ok(dex) = DexFile::parse(&bytes[s.offset..s.offset + s.size]) {
-                        let h = dex.header();
-                        report.dex_files.push(DexSummary {
-                            name: format!("embedded[{idx}]@{:#x}", s.offset),
-                            version: h.version.clone(),
-                            is_compact_dex: h.is_compact_dex,
-                            classes: h.class_defs_size,
-                            methods: h.method_ids_size,
-                            strings: h.string_ids_size,
-                        });
+                    if let Some(end) = s.offset.checked_add(s.size) {
+                        if let Some(slice) = bytes.get(s.offset..end) {
+                            if let Ok(dex) = DexFile::parse(slice) {
+                                let h = dex.header();
+                                report.dex_files.push(DexSummary {
+                                    name: format!("embedded[{idx}]@{:#x}", s.offset),
+                                    version: h.version.clone(),
+                                    is_compact_dex: h.is_compact_dex,
+                                    classes: h.class_defs_size,
+                                    methods: h.method_ids_size,
+                                    strings: h.string_ids_size,
+                                });
+                            }
+                        }
                     }
                 }
             }
@@ -1183,7 +1251,7 @@ fn collect_diff_sets(path: &str) -> std::result::Result<DiffSets, String> {
     let mut libs = BTreeSet::new();
 
     match kind {
-        AndroidFileKind::Dex => {
+        AndroidFileKind::Dex | AndroidFileKind::Cdex => {
             if let Ok(dex) = DexFile::parse(bytes) {
                 for i in 0..dex.class_count() {
                     if let Ok(o) = dex.class_outline(i) {

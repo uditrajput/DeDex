@@ -231,10 +231,23 @@ pub fn reverify_method_equivalence(
     let mut tests_run = 0usize;
     let mut any_unsupported = false;
 
+    let lifted_param_reg = ssa
+        .blocks
+        .iter()
+        .flat_map(|b| b.stmts.iter())
+        .find_map(|s| match &s.kind {
+            SsaStmtKind::Assign {
+                dst,
+                rhs: SsaRhs::Param { name, .. },
+            } if name != "this" => Some(*dst),
+            _ => None,
+        })
+        .unwrap_or(0);
+
     for &seed in &seeds {
         tests_run += 1;
         let orig = emu.execute(insns, &[(0, EmuValue::Int(seed))]);
-        let lifted = interp.execute(ssa, &[(0, EmuValue::Int(seed))]);
+        let lifted = interp.execute(ssa, &[(lifted_param_reg, EmuValue::Int(seed))]);
 
         match (orig, lifted) {
             (Ok(o), Ok((l, l_unsupported))) => {
@@ -422,14 +435,36 @@ fn run_java_harness(
     {
         return (false, None, None);
     }
-    let tmp_dir = std::env::temp_dir().join(format!("dedex_reverify_{}", std::process::id()));
+    static HARNESS_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = HARNESS_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_dir =
+        std::env::temp_dir().join(format!("dedex_reverify_jvm_{}_{}", std::process::id(), seq));
     let _ = std::fs::remove_dir_all(&tmp_dir);
     if std::fs::create_dir_all(&tmp_dir).is_err() {
         return (true, None, Some("Failed to create temp dir".to_string()));
     }
     let clean_fqn = class_fqn.replace('$', "_");
+    let valid_fqn = !clean_fqn.is_empty()
+        && clean_fqn.split('.').all(|seg| {
+            !seg.is_empty() && seg.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        });
+    let valid_method = !method_name.is_empty()
+        && method_name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if !valid_fqn || !valid_method {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return (
+            true,
+            None,
+            Some("Invalid Java class or method identifier".to_string()),
+        );
+    }
     let rel_java = format!("{}.java", clean_fqn.replace('.', "/"));
-    let src_path = tmp_dir.join(&rel_java);
+    let Ok(src_path) = dedex_core::sanitize_export_path(&tmp_dir, &rel_java) else {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return (true, None, Some("Invalid Java source path".to_string()));
+    };
     if let Some(p) = src_path.parent() {
         let _ = std::fs::create_dir_all(p);
     }
@@ -462,27 +497,31 @@ fn run_java_harness(
         let _ = std::fs::remove_dir_all(&tmp_dir);
         return (true, None, Some("Failed to write harness".to_string()));
     }
-    let compile = Command::new("javac")
+    let mut javac_cmd = Command::new("javac");
+    javac_cmd
         .arg("-d")
         .arg(&tmp_dir)
         .arg(&src_path)
-        .arg(&harness_path)
-        .output();
-    let Ok(comp_out) = compile else {
-        let _ = std::fs::remove_dir_all(&tmp_dir);
-        return (true, None, Some("javac invocation failed".to_string()));
+        .arg(&harness_path);
+    let comp_out = match run_cmd_with_timeout(javac_cmd, std::time::Duration::from_secs(10)) {
+        Ok(out) => out,
+        Err(msg) => {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            return (true, None, Some(msg));
+        }
     };
     if !comp_out.status.success() {
         let err = String::from_utf8_lossy(&comp_out.stderr).into_owned();
         let _ = std::fs::remove_dir_all(&tmp_dir);
         return (true, None, Some(err));
     }
-    let run = Command::new("java")
+    let mut java_cmd = Command::new("java");
+    java_cmd
         .arg("-Xmx128m")
         .arg("-cp")
         .arg(&tmp_dir)
-        .arg("_DedexHarness")
-        .output();
+        .arg("_DedexHarness");
+    let run = run_cmd_with_timeout(java_cmd, std::time::Duration::from_secs(10));
     let _ = std::fs::remove_dir_all(&tmp_dir);
     match run {
         Ok(out) if out.status.success() => {
@@ -497,7 +536,35 @@ fn run_java_harness(
             None,
             Some(String::from_utf8_lossy(&out.stderr).into_owned()),
         ),
-        Err(e) => (true, None, Some(e.to_string())),
+        Err(e) => (true, None, Some(e)),
+    }
+}
+
+fn run_cmd_with_timeout(
+    mut cmd: Command,
+    timeout: std::time::Duration,
+) -> std::result::Result<std::process::Output, String> {
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| format!("spawn failed: {e}"))?;
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                return child
+                    .wait_with_output()
+                    .map_err(|e| format!("wait_with_output failed: {e}"));
+            }
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("subprocess timed out after {}s", timeout.as_secs()));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(e) => return Err(format!("try_wait failed: {e}")),
+        }
     }
 }
 
@@ -518,7 +585,13 @@ pub fn check_javac_recompilable(
     let tmp_dir =
         std::env::temp_dir().join(format!("dedex_reverify_{}_{}", std::process::id(), seq));
     let _ = std::fs::create_dir_all(&tmp_dir);
-    let src_path = tmp_dir.join(java_filename);
+    let Ok(src_path) = dedex_core::sanitize_export_path(&tmp_dir, java_filename) else {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return (true, Some(false), Some("invalid java filename".to_string()));
+    };
+    if let Some(p) = src_path.parent() {
+        let _ = std::fs::create_dir_all(p);
+    }
     if std::fs::write(&src_path, java_source).is_err() {
         let _ = std::fs::remove_dir_all(&tmp_dir);
         return (

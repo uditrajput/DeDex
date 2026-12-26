@@ -171,15 +171,16 @@ fn lift_symbol_internal(
     } else {
         NativeLiftMode::Fast
     };
+    let fn_ident = sanitize_c_identifier(&sym.name);
     let sig = c_signature_override
         .map(str::to_string)
-        .unwrap_or_else(|| format!("int64_t {}(void* arg0, void* arg1)", sym.name));
+        .unwrap_or_else(|| format!("int64_t {fn_ident}(void* arg0, void* arg1)"));
 
     let isolated = run_isolated(format!("decompile_native({})", sym.name), || {
         let file_off = elf
             .vaddr_to_offset(sym.addr)
             .unwrap_or_else(|| (sym.addr as usize).min(elf.as_bytes().len()));
-        let max_bytes = (sym.size as usize).clamp(4, 16_384);
+        let max_bytes = usize::try_from(sym.size).unwrap_or(16_384).clamp(4, 16_384);
         let code_slice = elf
             .as_bytes()
             .get(file_off..file_off.saturating_add(max_bytes).min(elf.as_bytes().len()))
@@ -229,21 +230,38 @@ fn lift_symbol_internal(
                 for (pc, op) in decoded_arm64 {
                     if branch_targets.contains(&pc) && !matches!(op, NirOp::Ret) {
                         c_body.push_str(&format!("  loc_{pc:x}:\n"));
+                        adrp_pages.clear();
                     }
-                    if let NirOp::MovImm { dst, imm } = &op {
-                        if *imm != 0 && (*imm & 0xfff) == 0 {
+                    match &op {
+                        NirOp::MovImm { dst, imm } if *imm != 0 && (*imm & 0xfff) == 0 => {
                             adrp_pages.insert(dst.clone(), *imm);
                         }
-                    } else if let NirOp::Add { dst: _, lhs, rhs } = &op {
-                        if let (Some(&page), Ok(off)) = (adrp_pages.get(lhs), rhs.parse::<i64>()) {
-                            let vaddr = page.wrapping_add(off) as u64;
-                            if let Some(s) = read_rodata_cstr(elf, vaddr) {
-                                c_body.push_str(&format!(
-                                    "    /* .rodata @ {vaddr:#x}: \"{}\" */\n",
-                                    s.escape_default()
-                                ));
+                        NirOp::Add { dst, lhs, rhs } => {
+                            if let (Some(&page), Ok(off)) =
+                                (adrp_pages.get(lhs), rhs.parse::<i64>())
+                            {
+                                let vaddr = page.wrapping_add(off) as u64;
+                                if let Some(s) = read_rodata_cstr(elf, vaddr) {
+                                    let safe = s.escape_default().to_string().replace("*/", "* /");
+                                    c_body.push_str(&format!(
+                                        "    /* .rodata @ {vaddr:#x}: \"{safe}\" */\n"
+                                    ));
+                                }
                             }
+                            adrp_pages.remove(dst);
                         }
+                        NirOp::MovImm { dst, .. }
+                        | NirOp::MovReg { dst, .. }
+                        | NirOp::Sub { dst, .. }
+                        | NirOp::Mul { dst, .. }
+                        | NirOp::Bitwise { dst, .. }
+                        | NirOp::Load { dst, .. } => {
+                            adrp_pages.remove(dst);
+                        }
+                        NirOp::Call { .. } => {
+                            adrp_pages.clear();
+                        }
+                        _ => {}
                     }
                     match &op {
                         NirOp::Ret => {
@@ -403,7 +421,7 @@ fn lift_symbol_internal(
                             && code_slice[i + 1] == 0x83
                             && code_slice[i + 2] == 0xec =>
                         {
-                            let imm = i64::from(code_slice[i + 3]);
+                            let imm = i64::from(code_slice[i + 3] as i8);
                             c_body.push_str(&format!("    rsp -= {imm};\n"));
                             nir_ops.push(NirOp::Sub {
                                 dst: "rsp".to_string(),
@@ -417,7 +435,7 @@ fn lift_symbol_internal(
                             && code_slice[i + 1] == 0x83
                             && code_slice[i + 2] == 0xc4 =>
                         {
-                            let imm = i64::from(code_slice[i + 3]);
+                            let imm = i64::from(code_slice[i + 3] as i8);
                             c_body.push_str(&format!("    rsp += {imm};\n"));
                             nir_ops.push(NirOp::Add {
                                 dst: "rsp".to_string(),
@@ -855,6 +873,45 @@ pub fn sanitize_c_identifier(raw: &str) -> String {
     } else if out.as_bytes()[0].is_ascii_digit() {
         out.insert_str(0, "fn_");
     }
+    if matches!(
+        out.as_str(),
+        "auto"
+            | "break"
+            | "case"
+            | "char"
+            | "const"
+            | "continue"
+            | "default"
+            | "do"
+            | "double"
+            | "else"
+            | "enum"
+            | "extern"
+            | "float"
+            | "for"
+            | "goto"
+            | "if"
+            | "inline"
+            | "int"
+            | "long"
+            | "register"
+            | "restrict"
+            | "return"
+            | "short"
+            | "signed"
+            | "sizeof"
+            | "static"
+            | "struct"
+            | "switch"
+            | "typedef"
+            | "union"
+            | "unsigned"
+            | "void"
+            | "volatile"
+            | "while"
+    ) {
+        out.insert_str(0, "fn_");
+    }
     out
 }
 
@@ -935,9 +992,10 @@ pub fn emit_recompilable_c_unit(
     let stack_locals = collect_stack_locals(hir);
 
     let mut out = String::new();
+    let safe_name = hir.name.replace("*/", "* /");
     out.push_str(&format!(
         "/* Recompilable C99 unit for {} ({:?} @ {:#x}) */\n",
-        hir.name, hir.abi, hir.addr
+        safe_name, hir.abi, hir.addr
     ));
     out.push_str(&format!("{sig} {{\n"));
     out.push_str("    (void)0;\n");
@@ -1053,7 +1111,6 @@ pub fn emit_recompilable_c_unit(
                     out.push_str(&format!("    return {ret_reg};\n"));
                 }
                 has_return = true;
-                break;
             }
             NirOp::RawInsn { addr, text, .. } => {
                 out.push_str(&format!("    /* {addr:#x}: {text} */\n"));
@@ -1216,9 +1273,9 @@ fn read_rodata_cstr(elf: &ElfFile<'_>, vaddr: u64) -> Option<String> {
 fn stack_local_name(base: &str, offset: i64) -> Option<String> {
     if matches!(base, "sp" | "x29" | "rbp" | "rsp" | "x31") {
         if offset >= 0 {
-            Some(format!("local_{offset}"))
+            Some(format!("local_{base}_{offset}"))
         } else {
-            Some(format!("local_neg_{}", offset.unsigned_abs()))
+            Some(format!("local_{base}_neg_{}", offset.unsigned_abs()))
         }
     } else {
         None

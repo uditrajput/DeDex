@@ -263,7 +263,10 @@ fn parse_encoded_value(dex: &DexFile<'_>, cur: &mut usize, depth: usize) -> Opti
         )),
         0x1b => Some(EncodedValue::Enum(read_le_unsigned(data, cur, size)? as u32)),
         0x1c => {
-            let len = (read_uleb128(data, cur).ok()? as usize).min(MAX_ARRAY_ELEMS);
+            let len = read_uleb128(data, cur).ok()? as usize;
+            if len > MAX_ARRAY_ELEMS {
+                return None;
+            }
             let mut items = Vec::with_capacity(len.min(64));
             for _ in 0..len {
                 items.push(parse_encoded_value(dex, cur, depth + 1)?);
@@ -292,7 +295,10 @@ fn parse_encoded_annotation(
     let data = dex.raw_bytes();
     let type_idx = read_uleb128(data, cur).ok()?;
     let type_desc = dex.type_desc(type_idx).ok()?;
-    let size = (read_uleb128(data, cur).ok()? as usize).min(256);
+    let size = read_uleb128(data, cur).ok()? as usize;
+    if size > 256 {
+        return None;
+    }
     let mut elements = Vec::with_capacity(size.min(32));
     for _ in 0..size {
         let name_idx = read_uleb128(data, cur).ok()?;
@@ -346,9 +352,32 @@ impl<'a> DexFile<'a> {
             });
         }
         let data = self.raw_bytes();
-        let off = self.header().class_defs_off as usize + (idx as usize) * 32;
-        let annotations_off = read_u32_at(data, off + 20).unwrap_or(0) as usize;
-        if annotations_off == 0 || annotations_off.saturating_add(16) > data.len() {
+        let off = (self.header().class_defs_off as usize)
+            .checked_add(
+                (idx as usize)
+                    .checked_mul(32)
+                    .ok_or(DedexError::BoundsExceeded {
+                        context: "DEX class_defs",
+                        offset: idx as usize,
+                        needed: 32,
+                    })?,
+            )
+            .ok_or(DedexError::BoundsExceeded {
+                context: "DEX class_defs",
+                offset: idx as usize,
+                needed: 32,
+            })?;
+        let ann_ptr_off = off.checked_add(20).ok_or(DedexError::BoundsExceeded {
+            context: "DEX class_defs annotations_off",
+            offset: off,
+            needed: 4,
+        })?;
+        let annotations_off = read_u32_at(data, ann_ptr_off).unwrap_or(0) as usize;
+        if annotations_off == 0
+            || annotations_off
+                .checked_add(16)
+                .is_none_or(|e| e > data.len())
+        {
             return Ok(ClassAnnotations::default());
         }
 
@@ -363,45 +392,63 @@ impl<'a> DexFile<'a> {
         };
 
         let mut cur = annotations_off + 16;
-        for _ in 0..fields_size.min(65_536) {
+        if fields_size > 65_536 || methods_size > 65_536 || params_size > 65_536 {
+            return Ok(out);
+        }
+        for _ in 0..fields_size {
+            let Some(cur_4) = cur.checked_add(4) else {
+                break;
+            };
             let (Some(field_idx), Some(ann_off)) =
-                (read_u32_at(data, cur), read_u32_at(data, cur + 4))
+                (read_u32_at(data, cur), read_u32_at(data, cur_4))
             else {
                 break;
             };
-            cur += 8;
+            cur = cur.saturating_add(8);
             let anns = parse_annotation_set(self, ann_off as usize);
             if !anns.is_empty() {
                 out.field_annotations.insert(field_idx, anns);
             }
         }
 
-        for _ in 0..methods_size.min(65_536) {
+        for _ in 0..methods_size {
+            let Some(cur_4) = cur.checked_add(4) else {
+                break;
+            };
             let (Some(method_idx), Some(ann_off)) =
-                (read_u32_at(data, cur), read_u32_at(data, cur + 4))
+                (read_u32_at(data, cur), read_u32_at(data, cur_4))
             else {
                 break;
             };
-            cur += 8;
+            cur = cur.saturating_add(8);
             let anns = parse_annotation_set(self, ann_off as usize);
             if !anns.is_empty() {
                 out.method_annotations.insert(method_idx, anns);
             }
         }
 
-        for _ in 0..params_size.min(65_536) {
+        for _ in 0..params_size {
+            let Some(cur_4) = cur.checked_add(4) else {
+                break;
+            };
             let (Some(method_idx), Some(set_ref_off)) =
-                (read_u32_at(data, cur), read_u32_at(data, cur + 4))
+                (read_u32_at(data, cur), read_u32_at(data, cur_4))
             else {
                 break;
             };
-            cur += 8;
+            cur = cur.saturating_add(8);
             let set_ref = set_ref_off as usize;
             if let Some(param_count) = read_u32_at(data, set_ref) {
-                let mut per_param = Vec::with_capacity((param_count as usize).min(64));
-                for p in 0..(param_count as usize).min(256) {
-                    let set_off = read_u32_at(data, set_ref + 4 + p * 4).unwrap_or(0) as usize;
-                    per_param.push(parse_annotation_set(self, set_off));
+                let p_count = (param_count as usize).min(256);
+                let mut per_param = Vec::with_capacity(p_count.min(64));
+                for p in 0..p_count {
+                    let Some(item_off) = set_ref.checked_add(4 + p * 4) else {
+                        break;
+                    };
+                    let Some(set_off) = read_u32_at(data, item_off) else {
+                        break;
+                    };
+                    per_param.push(parse_annotation_set(self, set_off as usize));
                 }
                 out.parameter_annotations.insert(method_idx, per_param);
             }
@@ -429,6 +476,7 @@ impl<'a> DexFile<'a> {
         let mut line: i64 = i64::from(line_start);
         let mut line_table = Vec::new();
         let mut active_locals: BTreeMap<u16, usize> = BTreeMap::new();
+        let mut last_local_by_reg: BTreeMap<u16, usize> = BTreeMap::new();
         let mut locals: Vec<DebugLocalVar> = Vec::new();
 
         for _ in 0..MAX_DEBUG_OPS {
@@ -460,6 +508,11 @@ impl<'a> DexFile<'a> {
                     };
                     if let (Some(ni), Some(ti)) = (name_idx, type_idx) {
                         if let (Ok(name), Ok(type_desc)) = (self.string(ni), self.type_desc(ti)) {
+                            if let Some(prev_idx) = active_locals.remove(&reg) {
+                                if let Some(prev_local) = locals.get_mut(prev_idx) {
+                                    prev_local.end_pc = Some(address);
+                                }
+                            }
                             let signature = sig_idx.and_then(|si| self.string(si).ok());
                             let idx = locals.len();
                             locals.push(DebugLocalVar {
@@ -471,6 +524,7 @@ impl<'a> DexFile<'a> {
                                 end_pc: None,
                             });
                             active_locals.insert(reg, idx);
+                            last_local_by_reg.insert(reg, idx);
                         }
                     }
                 }
@@ -486,14 +540,17 @@ impl<'a> DexFile<'a> {
                 0x06 => {
                     // DBG_RESTART_LOCAL
                     let reg = read_uleb128(data, &mut cur).ok()? as u16;
-                    if let Some(prev) = locals.iter().rfind(|l| l.reg == reg).cloned() {
-                        let idx = locals.len();
-                        locals.push(DebugLocalVar {
-                            start_pc: address,
-                            end_pc: None,
-                            ..prev
-                        });
-                        active_locals.insert(reg, idx);
+                    if let Some(&prev_idx) = last_local_by_reg.get(&reg) {
+                        if let Some(prev) = locals.get(prev_idx).cloned() {
+                            let idx = locals.len();
+                            locals.push(DebugLocalVar {
+                                start_pc: address,
+                                end_pc: None,
+                                ..prev
+                            });
+                            active_locals.insert(reg, idx);
+                            last_local_by_reg.insert(reg, idx);
+                        }
                     }
                 }
                 0x07 | 0x08 => {} // DBG_SET_PROLOGUE_END / DBG_SET_EPILOGUE_BEGIN
@@ -548,10 +605,12 @@ impl<'a> DexFile<'a> {
         if idx >= size {
             return None;
         }
-        let off = (base as usize).checked_add((idx as usize) * 8)?;
+        let byte_off = (idx as usize).checked_mul(8)?;
+        let off = (base as usize).checked_add(byte_off)?;
+        let off_4 = off.checked_add(4)?;
         let data = self.raw_bytes();
         let kind = read_u16_at(data, off)?;
-        let target_idx = read_u16_at(data, off + 4)? as u32;
+        let target_idx = read_u16_at(data, off_4)? as u32;
         Some(MethodHandleInfo { kind, target_idx })
     }
 
@@ -561,7 +620,8 @@ impl<'a> DexFile<'a> {
         if idx >= size {
             return None;
         }
-        let ptr_off = (base as usize).checked_add((idx as usize) * 4)?;
+        let byte_off = (idx as usize).checked_mul(4)?;
+        let ptr_off = (base as usize).checked_add(byte_off)?;
         let arr_off = read_u32_at(self.raw_bytes(), ptr_off)? as usize;
         let mut cur = arr_off;
         let len = read_uleb128(self.raw_bytes(), &mut cur).ok()? as usize;

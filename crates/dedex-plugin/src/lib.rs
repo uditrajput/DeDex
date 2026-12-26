@@ -62,12 +62,17 @@ impl PluginRegistry {
     }
 }
 
-static DEX_CACHE: OnceLock<Mutex<HashMap<PathBuf, Vec<Vec<u8>>>>> = OnceLock::new();
+type DexBufferCache = Mutex<HashMap<(PathBuf, u64), Vec<Vec<u8>>>>;
+
+static DEX_CACHE: OnceLock<DexBufferCache> = OnceLock::new();
 
 fn cached_dex_buffers(path: &Path) -> Result<Vec<Vec<u8>>> {
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let file_len = std::fs::metadata(&canonical).map(|m| m.len()).unwrap_or(0);
+    let cache_key = (canonical, file_len);
     let cache = DEX_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = cache.lock() {
-        if let Some(bufs) = guard.get(path) {
+        if let Some(bufs) = guard.get(&cache_key) {
             return Ok(bufs.clone());
         }
     }
@@ -82,7 +87,10 @@ fn cached_dex_buffers(path: &Path) -> Result<Vec<Vec<u8>>> {
         }
     }
     if let Ok(mut guard) = cache.lock() {
-        guard.insert(path.to_path_buf(), bufs.clone());
+        if guard.len() >= 16 {
+            guard.clear();
+        }
+        guard.insert(cache_key, bufs.clone());
     }
     Ok(bufs)
 }

@@ -1,6 +1,8 @@
 //! Lenient, zero-copy ZIP/APK/AAB/XAPK/APEX reader with zip-bomb protection.
 
 use std::io::Read;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use dedex_core::{BudgetConfig, DedexError, Result};
 use flate2::read::DeflateDecoder;
@@ -58,6 +60,7 @@ pub struct LenientZip<'a> {
     cd_offset: usize,
     cd_size: usize,
     entries: Vec<ZipEntry>,
+    total_decompressed: Arc<AtomicU64>,
 }
 
 impl<'a> LenientZip<'a> {
@@ -133,6 +136,7 @@ impl<'a> LenientZip<'a> {
             cd_offset,
             cd_size,
             entries,
+            total_decompressed: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -229,8 +233,9 @@ impl<'a> LenientZip<'a> {
         }
         let compressed = &self.data[data_start..data_end];
         let limit = budget.max_entry_uncompressed_bytes;
+        let total_limit = budget.max_total_uncompressed_bytes;
 
-        match entry.method {
+        let out = match entry.method {
             CompressionMethod::Stored => {
                 if (compressed.len() as u64) > limit {
                     return Err(DedexError::Decompression(format!(
@@ -238,14 +243,14 @@ impl<'a> LenientZip<'a> {
                         entry.name
                     )));
                 }
-                Ok(compressed.to_vec())
+                compressed.to_vec()
             }
             CompressionMethod::Deflated => {
                 let decoder = DeflateDecoder::new(compressed);
                 let mut limited = decoder.take(limit.saturating_add(1));
-                let mut out = Vec::with_capacity(
-                    usize::try_from(entry.uncompressed_size.min(limit)).unwrap_or(0),
-                );
+                let prealloc = usize::try_from(entry.uncompressed_size.min(limit).min(1024 * 1024))
+                    .unwrap_or(0);
+                let mut out = Vec::with_capacity(prealloc);
                 limited.read_to_end(&mut out)?;
                 if (out.len() as u64) > limit {
                     return Err(DedexError::Decompression(format!(
@@ -253,13 +258,26 @@ impl<'a> LenientZip<'a> {
                         entry.name
                     )));
                 }
-                Ok(out)
+                out
             }
-            CompressionMethod::Other(m) => Err(DedexError::UnsupportedVersion {
-                format: "ZIP compression method",
-                version: m.to_string(),
-            }),
+            CompressionMethod::Other(m) => {
+                return Err(DedexError::UnsupportedVersion {
+                    format: "ZIP compression method",
+                    version: m.to_string(),
+                });
+            }
+        };
+
+        let new_total = self
+            .total_decompressed
+            .fetch_add(out.len() as u64, Ordering::Relaxed)
+            .saturating_add(out.len() as u64);
+        if new_total > total_limit {
+            return Err(DedexError::Decompression(format!(
+                "zip-bomb guard: archive exceeded max total uncompressed limit ({total_limit} bytes)"
+            )));
         }
+        Ok(out)
     }
 }
 
@@ -289,37 +307,46 @@ fn find_eocd(data: &[u8]) -> Result<usize> {
 
 #[inline]
 pub(crate) fn read_u16_le(data: &[u8], offset: usize) -> Result<u16> {
-    let slice = data
-        .get(offset..offset + 2)
-        .ok_or(DedexError::BoundsExceeded {
-            context: "read_u16_le",
-            offset,
-            needed: 2,
-        })?;
+    let end = offset.checked_add(2).ok_or(DedexError::BoundsExceeded {
+        context: "read_u16_le",
+        offset,
+        needed: 2,
+    })?;
+    let slice = data.get(offset..end).ok_or(DedexError::BoundsExceeded {
+        context: "read_u16_le",
+        offset,
+        needed: 2,
+    })?;
     Ok(u16::from_le_bytes([slice[0], slice[1]]))
 }
 
 #[inline]
 pub(crate) fn read_u32_le(data: &[u8], offset: usize) -> Result<u32> {
-    let slice = data
-        .get(offset..offset + 4)
-        .ok_or(DedexError::BoundsExceeded {
-            context: "read_u32_le",
-            offset,
-            needed: 4,
-        })?;
+    let end = offset.checked_add(4).ok_or(DedexError::BoundsExceeded {
+        context: "read_u32_le",
+        offset,
+        needed: 4,
+    })?;
+    let slice = data.get(offset..end).ok_or(DedexError::BoundsExceeded {
+        context: "read_u32_le",
+        offset,
+        needed: 4,
+    })?;
     Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
 #[inline]
 pub(crate) fn read_u64_le(data: &[u8], offset: usize) -> Result<u64> {
-    let slice = data
-        .get(offset..offset + 8)
-        .ok_or(DedexError::BoundsExceeded {
-            context: "read_u64_le",
-            offset,
-            needed: 8,
-        })?;
+    let end = offset.checked_add(8).ok_or(DedexError::BoundsExceeded {
+        context: "read_u64_le",
+        offset,
+        needed: 8,
+    })?;
+    let slice = data.get(offset..end).ok_or(DedexError::BoundsExceeded {
+        context: "read_u64_le",
+        offset,
+        needed: 8,
+    })?;
     Ok(u64::from_le_bytes([
         slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
     ]))

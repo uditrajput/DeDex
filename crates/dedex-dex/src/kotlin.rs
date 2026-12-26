@@ -95,15 +95,17 @@ impl KotlinMetadata {
                 }
                 2 => {
                     let len = read_uleb128(bytes, &mut cursor)? as usize;
-                    let slice =
-                        bytes
-                            .get(cursor..cursor + len)
-                            .ok_or(DedexError::BoundsExceeded {
-                                context: "Kotlin protobuf length-delimited",
-                                offset: cursor,
-                                needed: len,
-                            })?;
-                    cursor += len;
+                    let end = cursor.checked_add(len).ok_or(DedexError::BoundsExceeded {
+                        context: "Kotlin protobuf length-delimited",
+                        offset: cursor,
+                        needed: len,
+                    })?;
+                    let slice = bytes.get(cursor..end).ok_or(DedexError::BoundsExceeded {
+                        context: "Kotlin protobuf length-delimited",
+                        offset: cursor,
+                        needed: len,
+                    })?;
+                    cursor = end;
                     fields.push((field_num, ProtoValue::Bytes(slice)));
                 }
                 5 => {

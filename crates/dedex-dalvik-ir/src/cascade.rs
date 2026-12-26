@@ -68,6 +68,7 @@ pub fn decompile_method(
         .map(|dbg| dbg.1)
         .unwrap_or_default();
 
+    let mut seen_param_names = std::collections::HashSet::new();
     let params_java = mref
         .as_ref()
         .map(|m| {
@@ -79,7 +80,7 @@ pub fn decompile_method(
                         .map(|t| t.to_java_name())
                         .unwrap_or_else(|| p.clone());
                     let short_ty = ty.rsplit('.').next().unwrap_or(&ty);
-                    let pname = debug_param_names
+                    let base_name = debug_param_names
                         .get(i)
                         .and_then(|opt| opt.as_ref())
                         .filter(|s| {
@@ -88,6 +89,13 @@ pub fn decompile_method(
                         })
                         .cloned()
                         .unwrap_or_else(|| meaningful_param_name(short_ty, i));
+                    let pname = if seen_param_names.insert(base_name.clone()) {
+                        base_name
+                    } else {
+                        let dedup = format!("{base_name}_{i}");
+                        seen_param_names.insert(dedup.clone());
+                        dedup
+                    };
                     format!("{short_ty} {pname}")
                 })
                 .collect::<Vec<_>>()

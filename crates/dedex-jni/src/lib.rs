@@ -221,9 +221,19 @@ pub fn resolve_jni_xrefs(
                     },
                 };
 
-                let c_sym = matched_symbol.as_deref().unwrap_or(&short_sym);
+                let raw_sym = matched_symbol.as_deref().unwrap_or(&short_sym);
+                let c_sym: String = raw_sym
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() || c == '_' {
+                            c
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect();
                 let c_signature =
-                    propagate_c_signature(c_sym, is_static, &mref.params, &mref.return_type);
+                    propagate_c_signature(&c_sym, is_static, &mref.params, &mref.return_type);
 
                 xrefs.push(JniXref {
                     java_class: outline.descriptor.clone(),

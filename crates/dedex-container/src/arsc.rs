@@ -54,10 +54,13 @@ impl ResourceTable {
         let mut table = Self::default();
         let mut cursor = header_size;
 
-        while cursor + 8 <= total_size {
+        while cursor.checked_add(8).is_some_and(|e| e <= total_size) {
             let chunk_type = read_u16_le(data, cursor)?;
             let chunk_size = read_u32_le(data, cursor + 4)? as usize;
-            if chunk_size < 8 || cursor + chunk_size > total_size {
+            let Some(chunk_end) = cursor.checked_add(chunk_size) else {
+                break;
+            };
+            if chunk_size < 8 || chunk_end > total_size {
                 break;
             }
             match chunk_type {
@@ -66,11 +69,11 @@ impl ResourceTable {
                     table.global_strings = pool;
                 }
                 RES_TABLE_PACKAGE_TYPE => {
-                    parse_package_chunk(data, cursor, cursor + chunk_size, &mut table.entries)?;
+                    parse_package_chunk(data, cursor, chunk_end, &mut table.entries)?;
                 }
                 _ => {}
             }
-            cursor += chunk_size;
+            cursor = chunk_end;
         }
 
         Ok(table)
@@ -88,41 +91,59 @@ fn parse_package_chunk(
     pkg_end: usize,
     out: &mut HashMap<u32, ResourceEntry>,
 ) -> Result<()> {
-    if pkg_start + 288 > pkg_end {
+    if pkg_start.checked_add(288).is_none_or(|e| e > pkg_end) {
         return Ok(());
     }
-    let header_size = read_u16_le(data, pkg_start + 2)? as usize;
+    let header_size = (read_u16_le(data, pkg_start + 2)? as usize).max(288);
     let pkg_id = read_u32_le(data, pkg_start + 8)?;
     let type_strings_off = read_u32_le(data, pkg_start + 268)? as usize;
     let key_strings_off = read_u32_le(data, pkg_start + 276)? as usize;
 
-    let type_strings = if type_strings_off > 0 && pkg_start + type_strings_off < pkg_end {
+    let type_strings = if type_strings_off > 0
+        && pkg_start
+            .checked_add(type_strings_off)
+            .is_some_and(|p| p < pkg_end)
+    {
         StringPool::parse(data, pkg_start + type_strings_off)?.0
     } else {
         StringPool::default()
     };
-    let key_strings = if key_strings_off > 0 && pkg_start + key_strings_off < pkg_end {
+    let key_strings = if key_strings_off > 0
+        && pkg_start
+            .checked_add(key_strings_off)
+            .is_some_and(|p| p < pkg_end)
+    {
         StringPool::parse(data, pkg_start + key_strings_off)?.0
     } else {
         StringPool::default()
     };
 
-    let mut cursor = pkg_start + header_size;
-    while cursor + 8 <= pkg_end {
+    let Some(mut cursor) = pkg_start.checked_add(header_size) else {
+        return Ok(());
+    };
+    while cursor.checked_add(8).is_some_and(|e| e <= pkg_end) {
         let chunk_type = read_u16_le(data, cursor)?;
-        let hdr_size = read_u16_le(data, cursor + 2)? as usize;
+        let hdr_size = (read_u16_le(data, cursor + 2)? as usize).max(20);
         let chunk_size = read_u32_le(data, cursor + 4)? as usize;
-        if chunk_size < 8 || cursor + chunk_size > pkg_end {
+        let Some(chunk_end) = cursor.checked_add(chunk_size) else {
+            break;
+        };
+        if chunk_size < 8 || chunk_end > pkg_end {
             break;
         }
 
-        if chunk_type == RES_TABLE_TYPE_TYPE && cursor + 20 <= pkg_end {
+        if chunk_type == RES_TABLE_TYPE_TYPE && cursor.checked_add(20).is_some_and(|e| e <= pkg_end)
+        {
             let type_id = data[cursor + 8] as u32;
             let flags = data[cursor + 9];
             let entry_count = read_u32_le(data, cursor + 12)? as usize;
             let entries_start = read_u32_le(data, cursor + 16)? as usize;
-            let offsets_base = cursor + hdr_size;
-            let entries_base = cursor + entries_start;
+            let Some(offsets_base) = cursor.checked_add(hdr_size) else {
+                break;
+            };
+            let Some(entries_base) = cursor.checked_add(entries_start) else {
+                break;
+            };
             let type_name = type_strings
                 .get(type_id.saturating_sub(1))
                 .unwrap_or("unknown")
@@ -133,16 +154,20 @@ fn parse_package_chunk(
 
             for i in 0..entry_count.min(65_536) {
                 let (entry_idx, rel_off) = if is_sparse {
-                    let pos = offsets_base + i * 4;
-                    if pos + 4 > cursor + chunk_size {
+                    let Some(pos) = offsets_base.checked_add(i * 4) else {
+                        break;
+                    };
+                    if pos.checked_add(4).is_none_or(|e| e > chunk_end) {
                         break;
                     }
                     let idx = read_u16_le(data, pos)? as u32;
                     let off = (read_u16_le(data, pos + 2)? as usize) * 4;
                     (idx, off)
                 } else if is_offset16 {
-                    let pos = offsets_base + i * 2;
-                    if pos + 2 > cursor + chunk_size {
+                    let Some(pos) = offsets_base.checked_add(i * 2) else {
+                        break;
+                    };
+                    if pos.checked_add(2).is_none_or(|e| e > chunk_end) {
                         break;
                     }
                     let raw = read_u16_le(data, pos)?;
@@ -151,8 +176,10 @@ fn parse_package_chunk(
                     }
                     (i as u32, (raw as usize) * 4)
                 } else {
-                    let pos = offsets_base + i * 4;
-                    if pos + 4 > cursor + chunk_size {
+                    let Some(pos) = offsets_base.checked_add(i * 4) else {
+                        break;
+                    };
+                    if pos.checked_add(4).is_none_or(|e| e > chunk_end) {
                         break;
                     }
                     let raw = read_u32_le(data, pos)?;
@@ -162,7 +189,9 @@ fn parse_package_chunk(
                     (i as u32, raw as usize)
                 };
 
-                let entry_pos = entries_base + rel_off;
+                let Some(entry_pos) = entries_base.checked_add(rel_off) else {
+                    continue;
+                };
                 if entry_pos + 8 > cursor + chunk_size {
                     continue;
                 }

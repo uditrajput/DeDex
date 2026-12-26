@@ -8,11 +8,11 @@ DeDex routinely processes **untrusted, tampered, and malicious APKs/binaries**. 
 
 | Threat Vector | Risk | Mitigation in DeDex |
 | :--- | :--- | :--- |
-| **ZIP Bomb / Polyglot APK** | Memory/disk exhaustion via huge uncompressed ratios or overlapping entries | Strict per-entry & total uncompressed byte quotas; streaming/bounded decompression; no blind extract-to-disk |
-| **Malformed AXML / ARSC / DEX / ELF** | Integer overflow, out-of-bounds slice panic, infinite ULEB128/offset loops | 100% safe Rust (`#![forbid(unsafe_code)]` in all parser crates); checked arithmetic (`checked_add`, `get()`); bounded recursion/loop counters |
+| **ZIP Bomb / Polyglot APK** | Memory/disk exhaustion via huge uncompressed ratios or overlapping entries | Strict per-entry & cumulative (`AtomicU64`) uncompressed byte quotas (`max_total_uncompressed_bytes`); streaming/bounded decompression; no blind extract-to-disk |
+| **Malformed AXML / ARSC / DEX / ELF** | Integer overflow, out-of-bounds slice panic, infinite ULEB128/offset loops | 100% safe Rust (`#![forbid(unsafe_code)]` in all parser crates); checked arithmetic (`checked_add`, `checked_mul`, `get()`); bounded recursion/loop counters |
 | **Obfuscated CFG DoS** | Exponential blowup or stack overflow in loop/region structuring | Per-method instruction & time budgets; iterative (non-recursive) graph algorithms; automatic Tier 2/5 fallback |
-| **Malicious Payload in Micro-Emulator** | Host filesystem, network, or process escape during Tier 4/Stage 3 emulation | **Zero-capability sandbox:** `dedex-verify` has no syscalls, no host FS, no network, strict memory cap (e.g., 16 MB), and deterministic fuel/step limit |
-| **Path Traversal on Export (`dedex decomp --out`)** | Class/resource names containing `../` or Windows reserved names overwriting host files | Canonical path sanitization; reject/mangle traversal segments; enforce output root containment |
+| **Malicious Payload in Micro-Emulator / Reverify** | Host filesystem, network, or process escape/hang during Tier 4/Stage 3 emulation | **Zero-capability sandbox:** `dedex-verify` has no syscalls, no host FS, no network, strict memory cap (e.g., 16 MB), deterministic fuel/step limit, and 10s wall-clock timeouts (`kill` on expiry) for `javac`/`java` harnesses |
+| **Path Traversal on Export (`dedex decomp --out`)** | Class/resource names containing `../`, symlinks, or Windows reserved names overwriting host files | Canonical path sanitization; component-level symlink rejection under output root; reject/mangle traversal segments; enforce output root containment |
 | **MCP / Agent Prompt Injection** | Malicious strings inside APK (`AndroidManifest.xml`, class names, comments) hijacking AI agents | Strict JSON schema wrapping; treat all extracted APK strings as untrusted data; never auto-execute shell commands from APK content |
 | **Untrusted Plugins** | Malicious third-party decryptor plugin compromising host | Default plugin runtime is **Wasm (`wasmtime`)** with WASI capabilities disabled unless explicitly granted |
 

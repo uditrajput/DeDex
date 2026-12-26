@@ -142,10 +142,24 @@ fn parse_xml_element(bytes: &[u8], summary: &mut ManifestSummary, depth: usize) 
     }
 
     if !elem_name.is_empty() && summary.xml_text.len() < 262_144 {
-        let indent = "  ".repeat(depth);
-        summary.xml_text.push_str(&format!("{indent}<{elem_name}"));
+        let indent = "  ".repeat(depth.min(64));
+        let esc_elem = elem_name
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
+        summary.xml_text.push_str(&format!("{indent}<{esc_elem}"));
         for (k, v) in &attrs {
-            summary.xml_text.push_str(&format!(" {k}=\"{v}\""));
+            let esc_k = k
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+                .replace('"', "&quot;");
+            let esc_v = v
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+                .replace('"', "&quot;");
+            summary.xml_text.push_str(&format!(" {esc_k}=\"{esc_v}\""));
         }
         if children.is_empty() {
             summary.xml_text.push_str(" />\n");

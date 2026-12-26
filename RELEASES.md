@@ -4,6 +4,19 @@
   <img src="images/DeDex%20Neon%20Android%20Decompiler%20Banner.png" alt="DeDex Neon Android Decompiler Banner" width="740" />
 </p>
 
+## v0.1.3 (Android Decompiler Accuracy, Security Hardening & RE Suite)
+
+- **Android Decompiler & AST Readability (`dedex-dex`, `dedex-dalvik-ir`):**
+  - Added full `annotations_directory_item` parsing (`class_annotations`, field/method/parameter annotations), `dalvik.annotation.Signature` generic extraction, `@kotlin.Metadata` extraction, `debug_info_item` local variable & line-number state machine, and `MethodHandle`/`CallSite` parsing (`dedex-dex/src/annotations.rs`).
+  - Upgraded `structurer.rs` to recursively structure multi-block `While` loop bodies (preserving nested `if/else`, `switch`, and `try/catch`), invert exit-edge loop conditions, emit `while (true)` for unconditional loops, lift `synchronized (lock)` blocks, and resolve typed `CatchHandler` + `} finally {` clauses.
+  - Added `StringBuilder` `.append()` chain folding to `+`, `CallSite` lambda/`makeConcatWithConstants` resolution, adjacent single-use inlining for `FieldGet`/`ArrayGet`/`CheckCast`/`InstanceOf`, method-level annotation & bridge markers in `recompilable.rs`, and automatic `0x7f......` -> `R.<type>.<name>` resource resolution.
+- **Android RE Workflows, `R.java` & MCP (`dedex-ui`, `dedex-cli`, `dedex-mcp`):**
+  - Added **📜 View R.java** synthesis from `resources.arsc`, workspace-wide **🔍 Find Usages** (`xrefs.rs` covering calls, fields, strings, and types), **🪝 Frida Hook** generation (`frida.rs` with signature parsing & overload-safe JS escaping), boundary-aware **Rename**, `dedex diff <a.apk> <b.apk> [--json]`, and the `dedex_find_xrefs` MCP tool (14 MCP tools total, all with 4-hint annotations).
+- **Security Hardening & Verification (`44/44` unit tests, `0` clippy warnings):**
+  - Hardened `dedex-core`, `dedex-dex`, `dedex-container` (`arsc`, `axml`, `aab_proto`, `zip`), `dedex-native`, `dedex-jni`, `dedex-verify`, `dedex-mcp`, `dedex-learn`, `dedex-plugin`, `dedex-cli`, and `dedex-ui` against stack overflow (`TypeDescriptor` 255-dim array cap), integer overflows (`checked_add` / `checked_mul` / `saturating_mul` in string pool, IL2CPP, Xamarin, and `fill-array-data-payload`), infinite loops, OOM pre-allocation, cumulative ZIP decompression quotas (`max_total_uncompressed_bytes`), component-level symlink traversal (`sanitize_export_path`), `javac`/`java` 10s wall-clock timeouts, UNC/network path leaks (`DEDEX_MCP_ROOT` confinement), XML/JS/C/Gradle/Maven/ADB injection, and deceptive read-only writes.
+  - Improved Dalvik SSA two-pass loop-header `Phi` insertion for back-edges, Java reserved keyword escaping for field declarations, CLI/MCP error propagation (`--apply`, `--out`, invalid `mode`) & Java dot-name matching in MCP tools, root `build.gradle` / `gradle.properties` in Gradle project exports, ADB launcher/exported activity selection, and Desktop UI tab deduplication.
+  - Hardened CLI/MCP input validation (strict flag/value/`--mode` parsing, JSON-RPC 2.0 version validation, `dedex_decode_arsc` standalone/`base/resources.arsc` support), fixed UTF-8 line-comment/expression handling, fixed `first_param` register seeding in micro-emulation/reverification, and updated `Cargo.lock` (`serde_json 1.0.157`, `serde 1.0.230`, `ab_glyph 0.2.33`, `owned_ttf_parser 0.25.3`, `pin-project-lite 0.2.19`) to resolve all `cargo-deny` advisories and yanked crates.
+
 ## v0.1.2 (Floating Search Dialog, Step Debugger, Right Outline, Gradle + Maven & One-Click Rebuild)
 
 - **Floating Search, Replace & Mark Dialog (`dedex-ui`):**

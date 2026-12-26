@@ -80,7 +80,12 @@ impl FailureCorpus {
                 fs::create_dir_all(parent)?;
             }
         }
-        let json = serde_json::to_string_pretty(&self.entries).unwrap_or_else(|_| "[]".to_string());
+        let json = serde_json::to_string_pretty(&self.entries).map_err(|e| {
+            dedex_core::DedexError::InvalidFormat {
+                format: "FailureCorpus",
+                reason: e.to_string(),
+            }
+        })?;
         fs::write(path, json)?;
         Ok(())
     }
