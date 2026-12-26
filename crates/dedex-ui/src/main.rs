@@ -933,8 +933,10 @@ impl DedexApp {
                         lib_buffers = bundle.so_buffers;
                     }
                     if let Ok(zip) = LenientZip::parse(bytes) {
-                        if let Some(arsc_entry) =
-                            zip.entries().iter().find(|e| e.name == "resources.arsc")
+                        if let Some(arsc_entry) = zip
+                            .entries()
+                            .iter()
+                            .find(|e| e.name == "resources.arsc" || e.name == "base/resources.arsc")
                         {
                             if let Ok(arsc_bytes) = zip.read_entry(arsc_entry, &budget) {
                                 if let Ok(table) = ResourceTable::parse(&arsc_bytes) {
@@ -960,7 +962,11 @@ impl DedexApp {
                     archive_files.push(p.clone());
                     if let Ok(slices) = extract_embedded_dex_slices(bytes) {
                         for s in slices {
-                            loaded_dex_buffers.push(bytes[s.offset..s.offset + s.size].to_vec());
+                            if let Some(end) = s.offset.checked_add(s.size) {
+                                if let Some(slice) = bytes.get(s.offset..end) {
+                                    loaded_dex_buffers.push(slice.to_vec());
+                                }
+                            }
                         }
                     }
                 }
@@ -1744,9 +1750,15 @@ impl DedexApp {
                                         .method_ref(m.method_idx)
                                         .map(|r| r.name)
                                         .unwrap_or_else(|_| "method".to_string());
+                                    let is_static =
+                                        m.access_flags.has(dedex_core::AccessFlags::STATIC);
+                                    let first_param = code_item
+                                        .registers_size
+                                        .saturating_sub(code_item.ins_size)
+                                        .saturating_add(u16::from(!is_static));
                                     match emu.execute_with_dex_trace(
                                         &insns,
-                                        &[(0, EmuValue::Int(seed))],
+                                        &[(first_param, EmuValue::Int(seed))],
                                         Some(&dex),
                                     ) {
                                         Ok((out, trace)) => {
@@ -2399,12 +2411,14 @@ function Download-WithProgress($url, $outPath, $maxPct) { \
                 let java_root = Path::new(&proj_dir).join("app/src/main/java");
                 if java_root.is_dir() {
                     let rel = decompiled.java_name.replace('.', "/").replace('$', "_");
-                    let proj_file = java_root.join(format!("{rel}.java"));
-                    if let Some(parent) = proj_file.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                    if std::fs::write(&proj_file, recompilable_java).is_ok() {
-                        saved_paths.push(proj_file.display().to_string());
+                    if let Ok(proj_file) = sanitize_export_path(&java_root, &format!("{rel}.java"))
+                    {
+                        if let Some(parent) = proj_file.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        if std::fs::write(&proj_file, recompilable_java).is_ok() {
+                            saved_paths.push(proj_file.display().to_string());
+                        }
                     }
                 }
                 if saved_paths.is_empty() {
@@ -2482,9 +2496,16 @@ function Download-WithProgress($url, $outPath, $maxPct) { \
         };
         match import_dedex_project(Path::new(&target)) {
             Ok(proj) => {
-                let has_source =
-                    !proj.source_package.is_empty() && Path::new(&proj.source_package).exists();
-                self.path_input = proj.source_package;
+                let is_unc = proj.source_package.starts_with("\\\\")
+                    || proj.source_package.starts_with("//");
+                let has_source = !is_unc
+                    && !proj.source_package.is_empty()
+                    && Path::new(&proj.source_package).exists();
+                self.path_input = if is_unc {
+                    String::new()
+                } else {
+                    proj.source_package
+                };
                 if has_source {
                     self.open_target();
                     self.status_msg =
@@ -6733,11 +6754,15 @@ fn replace_identifier_outside_literals(src: &str, from: &str, to: &str) -> Strin
     while i < bytes.len() {
         let b = bytes[i];
         if in_line_comment {
-            out.push(b as char);
-            if b == b'\n' {
-                in_line_comment = false;
+            if let Some(ch) = src[i..].chars().next() {
+                out.push(ch);
+                if ch == '\n' {
+                    in_line_comment = false;
+                }
+                i += ch.len_utf8();
+            } else {
+                break;
             }
-            i += 1;
             continue;
         }
         if in_block_comment {

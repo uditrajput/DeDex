@@ -405,8 +405,12 @@ impl VarContext {
                     }
                 }
             }
-            out.push(bytes[i] as char);
-            i += 1;
+            if let Some(ch) = expr[i..].chars().next() {
+                out.push(ch);
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
         }
         out
     }
@@ -1102,11 +1106,15 @@ pub fn resolve_android_resources(java_src: &str, res_map: &HashMap<u32, String>)
     while i < bytes.len() {
         let b = bytes[i];
         if in_line_comment {
-            out.push(b as char);
-            if b == b'\n' {
-                in_line_comment = false;
+            if let Some(ch) = java_src[i..].chars().next() {
+                out.push(ch);
+                if ch == '\n' {
+                    in_line_comment = false;
+                }
+                i += ch.len_utf8();
+            } else {
+                break;
             }
-            i += 1;
             continue;
         }
         if in_block_comment {

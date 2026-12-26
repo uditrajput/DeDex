@@ -134,7 +134,7 @@ pub fn decode_axml(data: &[u8]) -> Result<ManifestSummary> {
                         let attr_val = format_typed_value(&pool, raw_val_idx, val_type, val_data);
 
                         xml.push(' ');
-                        xml.push_str(attr_name);
+                        xml.push_str(&xml_escape(attr_name));
                         xml.push_str("=\"");
                         xml.push_str(&xml_escape(&attr_val));
                         xml.push('"');
@@ -190,11 +190,11 @@ pub fn decode_axml(data: &[u8]) -> Result<ManifestSummary> {
                 if cursor + 24 <= total_size {
                     let elem_name_idx = read_u32_le(data, cursor + 20)?;
                     let elem_name = pool.get(elem_name_idx).unwrap_or("unknown");
-                    for _ in 0..indent {
+                    for _ in 0..indent.min(64) {
                         xml.push_str("  ");
                     }
                     xml.push_str("</");
-                    xml.push_str(elem_name);
+                    xml.push_str(&xml_escape(elem_name));
                     xml.push_str(">\n");
                 }
             }

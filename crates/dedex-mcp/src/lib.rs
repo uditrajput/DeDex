@@ -19,11 +19,31 @@ use serde_json::{json, Value};
 
 #[derive(Debug, Deserialize)]
 struct JsonRpcRequest {
-    #[allow(dead_code)]
     jsonrpc: Option<String>,
     method: String,
     #[serde(default)]
     params: Value,
+}
+
+fn validate_mcp_path(raw: &str) -> Result<std::path::PathBuf, String> {
+    if raw.is_empty() || raw.contains('\0') {
+        return Err("invalid path".to_string());
+    }
+    if raw.starts_with("\\\\") || raw.starts_with("//") {
+        return Err("UNC/network paths are not allowed".to_string());
+    }
+    let p = std::path::Path::new(raw);
+    if let Ok(root_str) = std::env::var("DEDEX_MCP_ROOT") {
+        let canon_root = std::fs::canonicalize(&root_str)
+            .map_err(|e| format!("invalid DEDEX_MCP_ROOT '{root_str}': {e}"))?;
+        let canon_target =
+            std::fs::canonicalize(p).map_err(|e| format!("failed to access '{raw}': {e}"))?;
+        if !canon_target.starts_with(&canon_root) {
+            return Err(format!("path '{raw}' escapes DEDEX_MCP_ROOT"));
+        }
+        return Ok(canon_target);
+    }
+    Ok(p.to_path_buf())
 }
 
 #[derive(Debug, Serialize)]
@@ -73,6 +93,7 @@ pub fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string" },
+                    "lib": { "type": "string" },
                     "symbol": { "type": "string" },
                     "mode": { "type": "string", "enum": ["fast", "deep", "auto"] }
                 },
@@ -90,7 +111,14 @@ pub fn tool_definitions() -> Value {
             }, "annotations": ro_annotations },
             { "name": "dedex_verify_method", "description": "Run 3-stage self-healing & differential verification on a method", "inputSchema": class_schema, "annotations": ro_annotations },
             { "name": "dedex_analyze_billing", "description": "Analyze APK/DEX subscription, billing, license verification & entitlement mechanisms with controlled sandbox testing", "inputSchema": path_schema, "annotations": ro_annotations },
-            { "name": "dedex_decode_arsc", "description": "Decode standard, sparse, and OFFSET16 compact resources.arsc tables", "inputSchema": path_schema, "annotations": ro_annotations },
+            { "name": "dedex_decode_arsc", "description": "Decode standard, sparse, and OFFSET16 compact resources.arsc tables", "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Path to APK/AAB/resources.arsc" },
+                    "limit": { "type": "integer", "description": "Max entries to return (default 500, max 10000)" }
+                },
+                "required": ["path"]
+            }, "annotations": ro_annotations },
             { "name": "dedex_inspect_hybrid", "description": "Inspect Flutter, React Native Hermes, Unity IL2CPP, and Xamarin/.NET runtimes", "inputSchema": path_schema, "annotations": ro_annotations },
             { "name": "dedex_agent_scan", "description": "Run DeDex autonomous OWASP MASVS / MITRE Mobile / native CVE triage scan", "inputSchema": path_schema, "annotations": ro_annotations },
             { "name": "dedex_learn_rules", "description": "Synthesize deterministic IR rewrite rules from a DeDex failure corpus", "inputSchema": {
@@ -160,6 +188,17 @@ pub fn run_stdio_server() -> io::Result<()> {
             stdout.flush()?;
             continue;
         };
+        if req.jsonrpc.as_deref().is_some_and(|v| v != "2.0") {
+            let err_resp = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32600, "message": "Invalid Request: unsupported jsonrpc version" }
+            });
+            let serialized = serde_json::to_string(&err_resp).unwrap_or_default();
+            writeln!(stdout, "{serialized}")?;
+            stdout.flush()?;
+            continue;
+        }
 
         let resp = handle_request(id, &req.method, &req.params);
         let serialized = serde_json::to_string(&resp).unwrap_or_default();
@@ -260,11 +299,13 @@ fn load_mcp_bundle(
 /// Dispatches a single DeDex MCP tool call by name and JSON arguments.
 pub fn dispatch_tool(name: &str, args: &Value) -> Result<Value, String> {
     if name == "dedex_learn_rules" {
-        let corpus = args
-            .get("corpus_path")
-            .and_then(Value::as_str)
-            .and_then(|p| FailureCorpus::load(Path::new(p)).ok())
-            .unwrap_or_default();
+        let corpus = match args.get("corpus_path").and_then(Value::as_str) {
+            Some(p) => {
+                let safe_p = validate_mcp_path(p)?;
+                FailureCorpus::load(&safe_p).map_err(|e| e.to_string())?
+            }
+            None => FailureCorpus::default(),
+        };
         let rules = synthesize_candidate_rules(&corpus);
         return Ok(json!({
             "corpus_entries": corpus.entries.len(),
@@ -276,7 +317,8 @@ pub fn dispatch_tool(name: &str, args: &Value) -> Result<Value, String> {
         .get("path")
         .and_then(Value::as_str)
         .ok_or_else(|| "missing required argument: path".to_string())?;
-    let source = ByteSource::from_file(Path::new(path)).map_err(|e| e.to_string())?;
+    let safe_path = validate_mcp_path(path)?;
+    let source = ByteSource::from_file(&safe_path).map_err(|e| e.to_string())?;
     let bytes = source.as_bytes();
     let budget = BudgetConfig::default();
 
@@ -456,13 +498,22 @@ pub fn dispatch_tool(name: &str, args: &Value) -> Result<Value, String> {
             Ok(json!(report))
         }
         "dedex_decode_arsc" => {
-            let zip = LenientZip::parse(bytes).map_err(|e| e.to_string())?;
-            let entry = zip
-                .find_entry("resources.arsc")
-                .ok_or_else(|| "resources.arsc not found in package".to_string())?;
-            let raw = zip.read_entry(entry, &budget).map_err(|e| e.to_string())?;
-            let table = ResourceTable::parse(&raw).map_err(|e| e.to_string())?;
-            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(500) as usize;
+            let table = if bytes.starts_with(b"\x02\x00") {
+                ResourceTable::parse(bytes).map_err(|e| e.to_string())?
+            } else {
+                let zip = LenientZip::parse(bytes).map_err(|e| e.to_string())?;
+                let entry = zip
+                    .find_entry("resources.arsc")
+                    .or_else(|| zip.find_entry("base/resources.arsc"))
+                    .ok_or_else(|| "resources.arsc not found in package".to_string())?;
+                let raw = zip.read_entry(entry, &budget).map_err(|e| e.to_string())?;
+                ResourceTable::parse(&raw).map_err(|e| e.to_string())?
+            };
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(500)
+                .min(10_000) as usize;
             let entries: Vec<_> = table.entries.values().take(limit).cloned().collect();
             Ok(json!({
                 "total_entries": table.entries.len(),
@@ -516,7 +567,10 @@ pub fn dispatch_tool(name: &str, args: &Value) -> Result<Value, String> {
                         else {
                             continue;
                         };
-                        for insn in dedex_dalvik_ir::decode_instructions(&code.insns, 4096) {
+                        for insn in dedex_dalvik_ir::decode_instructions(
+                            &code.insns,
+                            budget.max_instructions,
+                        ) {
                             let detail = match &insn.kind {
                                 dedex_dalvik_ir::InsnKind::Invoke { method_idx, .. } => dex
                                     .method_ref(*method_idx)

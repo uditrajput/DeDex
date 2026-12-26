@@ -51,7 +51,17 @@ impl TypeDescriptor {
             b'L' if desc.ends_with(';') && desc.len() >= 3 => {
                 Some(Self::Object(desc[1..desc.len() - 1].to_string()))
             }
-            b'[' => Self::parse(&desc[1..]).map(|inner| Self::Array(Box::new(inner))),
+            b'[' => {
+                let dims = desc.bytes().take_while(|&b| b == b'[').count();
+                if dims > 255 {
+                    return None;
+                }
+                let mut cur = Self::parse(&desc[dims..])?;
+                for _ in 0..dims {
+                    cur = Self::Array(Box::new(cur));
+                }
+                Some(cur)
+            }
             _ => None,
         }
     }

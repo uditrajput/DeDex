@@ -866,12 +866,13 @@ pub fn export_gradle_project(
         build_maven_pom_file(pkg_id, &classpath_report),
     )?;
 
+    let safe_pkg = sanitize_android_pkg_id(pkg_id);
     let mf_xml = manifest
         .map(|m| m.xml_text.clone())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| {
             format!(
-                "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\" package=\"{pkg_id}\">\n    <application android:label=\"DeDexExport\" />\n</manifest>\n"
+                "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\" package=\"{safe_pkg}\">\n    <application android:label=\"DeDexExport\" />\n</manifest>\n"
             )
         });
     fs::write(main_dir.join("AndroidManifest.xml"), mf_xml)?;

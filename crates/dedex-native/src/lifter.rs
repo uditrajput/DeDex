@@ -1111,7 +1111,6 @@ pub fn emit_recompilable_c_unit(
                     out.push_str(&format!("    return {ret_reg};\n"));
                 }
                 has_return = true;
-                break;
             }
             NirOp::RawInsn { addr, text, .. } => {
                 out.push_str(&format!("    /* {addr:#x}: {text} */\n"));

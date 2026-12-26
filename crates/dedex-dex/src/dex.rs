@@ -595,24 +595,30 @@ fn parse_encoded_methods(
 
 #[inline]
 fn read_u16(data: &[u8], offset: usize) -> Result<u16> {
-    let slice = data
-        .get(offset..offset + 2)
-        .ok_or(DedexError::BoundsExceeded {
-            context: "DEX read_u16",
-            offset,
-            needed: 2,
-        })?;
+    let end = offset.checked_add(2).ok_or(DedexError::BoundsExceeded {
+        context: "DEX read_u16",
+        offset,
+        needed: 2,
+    })?;
+    let slice = data.get(offset..end).ok_or(DedexError::BoundsExceeded {
+        context: "DEX read_u16",
+        offset,
+        needed: 2,
+    })?;
     Ok(u16::from_le_bytes([slice[0], slice[1]]))
 }
 
 #[inline]
 fn read_u32(data: &[u8], offset: usize) -> Result<u32> {
-    let slice = data
-        .get(offset..offset + 4)
-        .ok_or(DedexError::BoundsExceeded {
-            context: "DEX read_u32",
-            offset,
-            needed: 4,
-        })?;
+    let end = offset.checked_add(4).ok_or(DedexError::BoundsExceeded {
+        context: "DEX read_u32",
+        offset,
+        needed: 4,
+    })?;
+    let slice = data.get(offset..end).ok_or(DedexError::BoundsExceeded {
+        context: "DEX read_u32",
+        offset,
+        needed: 4,
+    })?;
     Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }

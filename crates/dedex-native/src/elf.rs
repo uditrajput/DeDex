@@ -376,7 +376,12 @@ fn read_u16(data: &[u8], off: usize) -> Result<u16> {
 
 #[inline]
 fn read_u32(data: &[u8], off: usize) -> Result<u32> {
-    let s = data.get(off..off + 4).ok_or(DedexError::BoundsExceeded {
+    let end = off.checked_add(4).ok_or(DedexError::BoundsExceeded {
+        context: "ELF read_u32",
+        offset: off,
+        needed: 4,
+    })?;
+    let s = data.get(off..end).ok_or(DedexError::BoundsExceeded {
         context: "ELF read_u32",
         offset: off,
         needed: 4,
@@ -386,7 +391,12 @@ fn read_u32(data: &[u8], off: usize) -> Result<u32> {
 
 #[inline]
 fn read_u64(data: &[u8], off: usize) -> Result<u64> {
-    let s = data.get(off..off + 8).ok_or(DedexError::BoundsExceeded {
+    let end = off.checked_add(8).ok_or(DedexError::BoundsExceeded {
+        context: "ELF read_u64",
+        offset: off,
+        needed: 8,
+    })?;
+    let s = data.get(off..end).ok_or(DedexError::BoundsExceeded {
         context: "ELF read_u64",
         offset: off,
         needed: 8,

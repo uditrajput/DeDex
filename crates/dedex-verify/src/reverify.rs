@@ -231,10 +231,23 @@ pub fn reverify_method_equivalence(
     let mut tests_run = 0usize;
     let mut any_unsupported = false;
 
+    let lifted_param_reg = ssa
+        .blocks
+        .iter()
+        .flat_map(|b| b.stmts.iter())
+        .find_map(|s| match &s.kind {
+            SsaStmtKind::Assign {
+                dst,
+                rhs: SsaRhs::Param { name, .. },
+            } if name != "this" => Some(*dst),
+            _ => None,
+        })
+        .unwrap_or(0);
+
     for &seed in &seeds {
         tests_run += 1;
         let orig = emu.execute(insns, &[(0, EmuValue::Int(seed))]);
-        let lifted = interp.execute(ssa, &[(0, EmuValue::Int(seed))]);
+        let lifted = interp.execute(ssa, &[(lifted_param_reg, EmuValue::Int(seed))]);
 
         match (orig, lifted) {
             (Ok(o), Ok((l, l_unsupported))) => {

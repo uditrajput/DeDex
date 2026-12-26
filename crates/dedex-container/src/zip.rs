@@ -304,25 +304,31 @@ pub(crate) fn read_u16_le(data: &[u8], offset: usize) -> Result<u16> {
 
 #[inline]
 pub(crate) fn read_u32_le(data: &[u8], offset: usize) -> Result<u32> {
-    let slice = data
-        .get(offset..offset + 4)
-        .ok_or(DedexError::BoundsExceeded {
-            context: "read_u32_le",
-            offset,
-            needed: 4,
-        })?;
+    let end = offset.checked_add(4).ok_or(DedexError::BoundsExceeded {
+        context: "read_u32_le",
+        offset,
+        needed: 4,
+    })?;
+    let slice = data.get(offset..end).ok_or(DedexError::BoundsExceeded {
+        context: "read_u32_le",
+        offset,
+        needed: 4,
+    })?;
     Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
 #[inline]
 pub(crate) fn read_u64_le(data: &[u8], offset: usize) -> Result<u64> {
-    let slice = data
-        .get(offset..offset + 8)
-        .ok_or(DedexError::BoundsExceeded {
-            context: "read_u64_le",
-            offset,
-            needed: 8,
-        })?;
+    let end = offset.checked_add(8).ok_or(DedexError::BoundsExceeded {
+        context: "read_u64_le",
+        offset,
+        needed: 8,
+    })?;
+    let slice = data.get(offset..end).ok_or(DedexError::BoundsExceeded {
+        context: "read_u64_le",
+        offset,
+        needed: 8,
+    })?;
     Ok(u64::from_le_bytes([
         slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
     ]))
