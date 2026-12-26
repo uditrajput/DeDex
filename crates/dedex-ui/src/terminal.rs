@@ -274,12 +274,13 @@ fn split_shell_args(input: &str) -> Vec<String> {
 
 fn run_dedex_cli_command(cmd_line: &str, cwd: &Path) -> String {
     let args = split_shell_args(cmd_line);
+    let bin_name = if cfg!(windows) { "dedex.exe" } else { "dedex" };
     let exe = std::env::current_exe()
         .ok()
-        .and_then(|p| p.parent().map(|d| d.join("dedex.exe")))
+        .and_then(|p| p.parent().map(|d| d.join(bin_name)))
         .filter(|p| p.exists())
         .map(|p| p.display().to_string())
-        .unwrap_or_else(|| "dedex.exe".to_string());
+        .unwrap_or_else(|| bin_name.to_string());
 
     match Command::new(&exe).args(&args).current_dir(cwd).output() {
         Ok(out) => format_output(&out),

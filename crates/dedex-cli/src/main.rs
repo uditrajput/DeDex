@@ -88,7 +88,14 @@ fn main() -> ExitCode {
         }
         if matches!(
             arg.as_str(),
-            "--class" | "--out" | "--symbol" | "--mode" | "--seed" | "--export-cmake"
+            "--class"
+                | "--out"
+                | "--symbol"
+                | "--mode"
+                | "--seed"
+                | "--export-cmake"
+                | "--lib"
+                | "--fn"
         ) {
             skip_next = true;
             continue;

@@ -110,6 +110,26 @@ pub fn emit_recompilable_java_unit(
             }
         }
     }
+    let class_anns = find_class_annotations(dex, &outline.descriptor);
+    for ann in &class_anns.class_annotations {
+        if !ann.type_desc.starts_with("Ldalvik/annotation/") && ann.type_desc != "Lkotlin/Metadata;"
+        {
+            collect_import(&ann.type_desc, current_pkg, &mut imports, &mut seen_simple);
+        }
+    }
+    for anns in class_anns
+        .field_annotations
+        .values()
+        .chain(class_anns.method_annotations.values())
+    {
+        for ann in anns {
+            if !ann.type_desc.starts_with("Ldalvik/annotation/")
+                && ann.type_desc != "Lkotlin/Metadata;"
+            {
+                collect_import(&ann.type_desc, current_pkg, &mut imports, &mut seen_simple);
+            }
+        }
+    }
     if !imports.is_empty() {
         for imp in &imports {
             out.push_str(&format!("import {imp};\n"));
@@ -117,7 +137,6 @@ pub fn emit_recompilable_java_unit(
         out.push('\n');
     }
 
-    let class_anns = find_class_annotations(dex, &outline.descriptor);
     if let Some(km) = extract_kotlin_metadata(&class_anns.class_annotations) {
         out.push_str(&format!(
             "// Kotlin class (metadata v{:?}, kind={})\n",
@@ -150,7 +169,7 @@ pub fn emit_recompilable_java_unit(
     if let Some(ref sup) = outline.superclass {
         if sup != "Ljava/lang/Object;" {
             if let Some(td) = TypeDescriptor::parse(sup) {
-                out.push_str(&format!(" extends {}", td.to_java_name()));
+                out.push_str(&format!(" extends {}", td.to_java_name().replace('$', ".")));
             }
         }
     }
@@ -158,7 +177,7 @@ pub fn emit_recompilable_java_unit(
         let iface_names: Vec<String> = outline
             .interfaces
             .iter()
-            .filter_map(|i| TypeDescriptor::parse(i).map(|td| td.to_java_name()))
+            .filter_map(|i| TypeDescriptor::parse(i).map(|td| td.to_java_name().replace('$', ".")))
             .collect();
         if !iface_names.is_empty() {
             let kw = if outline.access_flags.has(dedex_core::AccessFlags::INTERFACE) {
@@ -182,7 +201,7 @@ pub fn emit_recompilable_java_unit(
             }
             let f_mods = f.access_flags.to_java_modifiers(false);
             let f_ty = TypeDescriptor::parse(&fref.type_desc)
-                .map(|t| t.to_java_name())
+                .map(|t| t.to_java_name().replace('$', "."))
                 .unwrap_or_else(|| "Object".to_string());
             if f_mods.is_empty() {
                 out.push_str(&format!("    {f_ty} {};\n", fref.name));
@@ -192,8 +211,21 @@ pub fn emit_recompilable_java_unit(
         }
     }
 
-    for m in &cls.methods {
+    let all_methods: Vec<&dedex_dex::EncodedMethod> = outline
+        .direct_methods
+        .iter()
+        .chain(outline.virtual_methods.iter())
+        .collect();
+    for (idx, m) in cls.methods.iter().enumerate() {
         out.push('\n');
+        if let Some(em) = all_methods.get(idx) {
+            if let Some(m_anns) = class_anns.method_annotations.get(&em.method_idx) {
+                out.push_str(&format_java_annotations(m_anns, "    "));
+            }
+            if em.access_flags.has(dedex_core::AccessFlags::BRIDGE) {
+                out.push_str("    // synthetic bridge method\n");
+            }
+        }
         for line in m.data.code.lines() {
             out.push_str("    ");
             out.push_str(line);

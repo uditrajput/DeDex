@@ -135,21 +135,49 @@ pub fn structure_ssa_regions_with_handlers(
                 } else {
                     StructuredRegion::Block(block.stmts.clone())
                 }
-            } else if let Some((cond_expr, _, _)) = last_cond {
-                let mut body_stmts = non_branch_stmts(block);
+            } else if let Some((cond_expr, target_b, _)) = last_cond {
+                let mut body_regions = Vec::new();
+                let hdr_stmts = non_branch_stmts(block);
+                if !hdr_stmts.is_empty() {
+                    body_regions.push(StructuredRegion::Block(hdr_stmts));
+                }
                 for b_id in (block.id + 1)..=tail_id {
-                    if visited.insert(b_id) {
-                        if let Some(body_blk) = ssa.blocks.get(b_id) {
-                            body_stmts.extend(non_branch_stmts(body_blk));
+                    if !visited.contains(&b_id) {
+                        let reg =
+                            collect_structured_region(ssa, b_id, &pred_count, &mut visited, 0);
+                        if !region_is_empty(&reg) {
+                            body_regions.push(reg);
+                        }
+                    }
+                }
+                let loop_cond = if target_b > tail_id || target_b < block.id {
+                    invert_cond_expr(&cond_expr)
+                } else {
+                    cond_expr
+                };
+                StructuredRegion::While {
+                    cond_expr: loop_cond,
+                    body: Box::new(unwrap_single_seq(StructuredRegion::Seq(body_regions))),
+                }
+            } else {
+                let mut body_regions = Vec::new();
+                let hdr_stmts = non_branch_stmts(block);
+                if !hdr_stmts.is_empty() {
+                    body_regions.push(StructuredRegion::Block(hdr_stmts));
+                }
+                for b_id in (block.id + 1)..=tail_id {
+                    if !visited.contains(&b_id) {
+                        let reg =
+                            collect_structured_region(ssa, b_id, &pred_count, &mut visited, 0);
+                        if !region_is_empty(&reg) {
+                            body_regions.push(reg);
                         }
                     }
                 }
                 StructuredRegion::While {
-                    cond_expr,
-                    body: Box::new(StructuredRegion::Block(body_stmts)),
+                    cond_expr: "true".to_string(),
+                    body: Box::new(unwrap_single_seq(StructuredRegion::Seq(body_regions))),
                 }
-            } else {
-                StructuredRegion::Block(block.stmts.clone())
             }
         } else if let Some((expr, cases, default_block)) = last_switch {
             let mut case_regions = Vec::with_capacity(cases.len());
@@ -250,7 +278,11 @@ pub fn structure_ssa_regions_with_handlers(
                     try_body: Box::new(StructuredRegion::Seq(flushed)),
                     catch_blocks,
                 });
-                pending_try = new_try.map(|ts| (ts, vec![region.clone()]));
+                pending_try = if consumed_cur {
+                    None
+                } else {
+                    new_try.map(|ts| (ts, vec![region.clone()]))
+                };
                 if new_try.is_none() && !consumed_cur {
                     regions.push(region);
                 }
@@ -567,7 +599,15 @@ fn non_branch_stmts(block: &SsaBlock) -> Vec<SsaStmt> {
 
 fn unwrap_single_seq(reg: StructuredRegion) -> StructuredRegion {
     match reg {
-        StructuredRegion::Seq(mut items) if items.len() == 1 => unwrap_single_seq(items.remove(0)),
+        StructuredRegion::Seq(items) => {
+            let mut non_empty: Vec<StructuredRegion> =
+                items.into_iter().filter(|r| !region_is_empty(r)).collect();
+            if non_empty.len() == 1 {
+                unwrap_single_seq(non_empty.remove(0))
+            } else {
+                StructuredRegion::Seq(non_empty)
+            }
+        }
         other => other,
     }
 }

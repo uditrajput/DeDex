@@ -422,14 +422,36 @@ fn run_java_harness(
     {
         return (false, None, None);
     }
-    let tmp_dir = std::env::temp_dir().join(format!("dedex_reverify_{}", std::process::id()));
+    static HARNESS_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = HARNESS_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_dir =
+        std::env::temp_dir().join(format!("dedex_reverify_jvm_{}_{}", std::process::id(), seq));
     let _ = std::fs::remove_dir_all(&tmp_dir);
     if std::fs::create_dir_all(&tmp_dir).is_err() {
         return (true, None, Some("Failed to create temp dir".to_string()));
     }
     let clean_fqn = class_fqn.replace('$', "_");
+    let valid_fqn = !clean_fqn.is_empty()
+        && clean_fqn.split('.').all(|seg| {
+            !seg.is_empty() && seg.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        });
+    let valid_method = !method_name.is_empty()
+        && method_name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if !valid_fqn || !valid_method {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return (
+            true,
+            None,
+            Some("Invalid Java class or method identifier".to_string()),
+        );
+    }
     let rel_java = format!("{}.java", clean_fqn.replace('.', "/"));
-    let src_path = tmp_dir.join(&rel_java);
+    let Ok(src_path) = dedex_core::sanitize_export_path(&tmp_dir, &rel_java) else {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return (true, None, Some("Invalid Java source path".to_string()));
+    };
     if let Some(p) = src_path.parent() {
         let _ = std::fs::create_dir_all(p);
     }
@@ -518,7 +540,13 @@ pub fn check_javac_recompilable(
     let tmp_dir =
         std::env::temp_dir().join(format!("dedex_reverify_{}_{}", std::process::id(), seq));
     let _ = std::fs::create_dir_all(&tmp_dir);
-    let src_path = tmp_dir.join(java_filename);
+    let Ok(src_path) = dedex_core::sanitize_export_path(&tmp_dir, java_filename) else {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return (true, Some(false), Some("invalid java filename".to_string()));
+    };
+    if let Some(p) = src_path.parent() {
+        let _ = std::fs::create_dir_all(p);
+    }
     if std::fs::write(&src_path, java_source).is_err() {
         let _ = std::fs::remove_dir_all(&tmp_dir);
         return (

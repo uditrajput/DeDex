@@ -243,9 +243,9 @@ impl<'a> LenientZip<'a> {
             CompressionMethod::Deflated => {
                 let decoder = DeflateDecoder::new(compressed);
                 let mut limited = decoder.take(limit.saturating_add(1));
-                let mut out = Vec::with_capacity(
-                    usize::try_from(entry.uncompressed_size.min(limit)).unwrap_or(0),
-                );
+                let prealloc = usize::try_from(entry.uncompressed_size.min(limit).min(1024 * 1024))
+                    .unwrap_or(0);
+                let mut out = Vec::with_capacity(prealloc);
                 limited.read_to_end(&mut out)?;
                 if (out.len() as u64) > limit {
                     return Err(DedexError::Decompression(format!(
@@ -289,13 +289,16 @@ fn find_eocd(data: &[u8]) -> Result<usize> {
 
 #[inline]
 pub(crate) fn read_u16_le(data: &[u8], offset: usize) -> Result<u16> {
-    let slice = data
-        .get(offset..offset + 2)
-        .ok_or(DedexError::BoundsExceeded {
-            context: "read_u16_le",
-            offset,
-            needed: 2,
-        })?;
+    let end = offset.checked_add(2).ok_or(DedexError::BoundsExceeded {
+        context: "read_u16_le",
+        offset,
+        needed: 2,
+    })?;
+    let slice = data.get(offset..end).ok_or(DedexError::BoundsExceeded {
+        context: "read_u16_le",
+        offset,
+        needed: 2,
+    })?;
     Ok(u16::from_le_bytes([slice[0], slice[1]]))
 }
 

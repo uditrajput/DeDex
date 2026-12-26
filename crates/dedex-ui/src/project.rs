@@ -277,19 +277,53 @@ pub fn verify_decompiled_classpath(
     }
 }
 
+fn sanitize_android_pkg_id(pkg_id: &str) -> String {
+    let cleaned: String = pkg_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        "com.dedex.app".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn xml_escape_text(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
 pub fn build_maven_pom_file(pkg_id: &str, classpath: &ClasspathVerificationReport) -> String {
-    let (group_id, artifact_id) = pkg_id.rsplit_once('.').unwrap_or(("com.dedex", pkg_id));
+    let safe_pkg = sanitize_android_pkg_id(pkg_id);
+    let (group_id, artifact_id) = safe_pkg
+        .rsplit_once('.')
+        .unwrap_or(("com.dedex", &safe_pkg));
     let mut deps_xml = String::new();
     for lib in &classpath.resolved_via_gradle {
         let mut parts = lib.gradle_coord.splitn(3, ':');
         if let (Some(g), Some(a), Some(v)) = (parts.next(), parts.next(), parts.next()) {
             deps_xml.push_str(&format!(
-                "        <dependency>\n            <groupId>{g}</groupId>\n            <artifactId>{a}</artifactId>\n            <version>{v}</version>\n        </dependency>\n"
+                "        <dependency>\n            <groupId>{}</groupId>\n            <artifactId>{}</artifactId>\n            <version>{}</version>\n        </dependency>\n",
+                xml_escape_text(g),
+                xml_escape_text(a),
+                xml_escape_text(v),
             ));
         }
     }
+    let esc_group = xml_escape_text(group_id);
+    let esc_art = xml_escape_text(artifact_id);
     format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<project xmlns=\"http://maven.apache.org/POM/4.0.0\"\n         xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"\n         xsi:schemaLocation=\"http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd\">\n    <modelVersion>4.0.0</modelVersion>\n    <groupId>{group_id}</groupId>\n    <artifactId>{artifact_id}</artifactId>\n    <version>1.0.0</version>\n    <packaging>jar</packaging>\n    <properties>\n        <maven.compiler.source>11</maven.compiler.source>\n        <maven.compiler.target>11</maven.compiler.target>\n        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>\n    </properties>\n    <repositories>\n        <repository>\n            <id>google</id>\n            <url>https://maven.google.com</url>\n        </repository>\n        <repository>\n            <id>central</id>\n            <url>https://repo.maven.apache.org/maven2</url>\n        </repository>\n    </repositories>\n    <build>\n        <sourceDirectory>app/src/main/java</sourceDirectory>\n    </build>\n    <dependencies>\n{deps_xml}    </dependencies>\n</project>\n"
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<project xmlns=\"http://maven.apache.org/POM/4.0.0\"\n         xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"\n         xsi:schemaLocation=\"http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd\">\n    <modelVersion>4.0.0</modelVersion>\n    <groupId>{esc_group}</groupId>\n    <artifactId>{esc_art}</artifactId>\n    <version>1.0.0</version>\n    <packaging>jar</packaging>\n    <properties>\n        <maven.compiler.source>11</maven.compiler.source>\n        <maven.compiler.target>11</maven.compiler.target>\n        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>\n    </properties>\n    <repositories>\n        <repository>\n            <id>google</id>\n            <url>https://maven.google.com</url>\n        </repository>\n        <repository>\n            <id>central</id>\n            <url>https://repo.maven.apache.org/maven2</url>\n        </repository>\n    </repositories>\n    <build>\n        <sourceDirectory>app/src/main/java</sourceDirectory>\n    </build>\n    <dependencies>\n{deps_xml}    </dependencies>\n</project>\n"
     )
 }
 
@@ -300,6 +334,7 @@ pub fn build_app_gradle_file(
     native_libs_written: usize,
     classpath: &ClasspathVerificationReport,
 ) -> String {
+    let safe_pkg = sanitize_android_pkg_id(pkg_id);
     let native_gradle_block = if native_libs_written > 0 {
         "\n    externalNativeBuild {\n        cmake {\n            path \"src/main/cpp/CMakeLists.txt\"\n        }\n    }"
     } else {
@@ -307,7 +342,8 @@ pub fn build_app_gradle_file(
     };
     let mut deps = String::from("    implementation fileTree(dir: 'libs', include: ['*.jar'])\n");
     for lib in &classpath.resolved_via_gradle {
-        deps.push_str(&format!("    implementation '{}'\n", lib.gradle_coord));
+        let safe_coord = lib.gradle_coord.replace('\'', "");
+        deps.push_str(&format!("    implementation '{safe_coord}'\n"));
     }
     let missing_note = if classpath.missing_imports.is_empty() {
         String::new()
@@ -325,7 +361,7 @@ pub fn build_app_gradle_file(
         )
     };
     format!(
-        "plugins {{\n    id 'com.android.application'\n}}\n\nandroid {{\n    namespace '{pkg_id}'\n    compileSdk {target_sdk}\n    defaultConfig {{\n        applicationId '{pkg_id}'\n        minSdk {min_sdk}\n        targetSdk {target_sdk}\n    }}{native_gradle_block}\n}}\n\nrepositories {{\n    google()\n    mavenCentral()\n}}\n\ndependencies {{\n{deps}}}\n{missing_note}"
+        "plugins {{\n    id 'com.android.application'\n}}\n\nandroid {{\n    namespace '{safe_pkg}'\n    compileSdk {target_sdk}\n    defaultConfig {{\n        applicationId '{safe_pkg}'\n        minSdk {min_sdk}\n        targetSdk {target_sdk}\n    }}{native_gradle_block}\n}}\n\nrepositories {{\n    google()\n    mavenCentral()\n}}\n\ndependencies {{\n{deps}}}\n{missing_note}"
     )
 }
 

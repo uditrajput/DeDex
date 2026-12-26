@@ -4,6 +4,17 @@
   <img src="images/DeDex%20Neon%20Android%20Decompiler%20Banner.png" alt="DeDex Neon Android Decompiler Banner" width="740" />
 </p>
 
+## v0.1.3 (Android Decompiler Accuracy, Security Hardening & RE Suite)
+
+- **Android Decompiler & AST Readability (`dedex-dex`, `dedex-dalvik-ir`):**
+  - Added full `annotations_directory_item` parsing (`class_annotations`, field/method/parameter annotations), `dalvik.annotation.Signature` generic extraction, `@kotlin.Metadata` extraction, `debug_info_item` local variable & line-number state machine, and `MethodHandle`/`CallSite` parsing (`dedex-dex/src/annotations.rs`).
+  - Upgraded `structurer.rs` to recursively structure multi-block `While` loop bodies (preserving nested `if/else`, `switch`, and `try/catch`), invert exit-edge loop conditions, emit `while (true)` for unconditional loops, lift `synchronized (lock)` blocks, and resolve typed `CatchHandler` + `} finally {` clauses.
+  - Added `StringBuilder` `.append()` chain folding to `+`, `CallSite` lambda/`makeConcatWithConstants` resolution, adjacent single-use inlining for `FieldGet`/`ArrayGet`/`CheckCast`/`InstanceOf`, method-level annotation & bridge markers in `recompilable.rs`, and automatic `0x7f......` -> `R.<type>.<name>` resource resolution.
+- **Android RE Workflows, `R.java` & MCP (`dedex-ui`, `dedex-cli`, `dedex-mcp`):**
+  - Added **📜 View R.java** synthesis from `resources.arsc`, workspace-wide **🔍 Find Usages** (`xrefs.rs` covering calls, fields, strings, and types), **🪝 Frida Hook** generation (`frida.rs` with signature parsing & overload-safe JS escaping), boundary-aware **Rename**, `dedex diff <a.apk> <b.apk> [--json]`, and the `dedex_find_xrefs` MCP tool (14 MCP tools total, all with 4-hint annotations).
+- **Security Hardening & Verification (`43/43` unit tests, `0` clippy warnings):**
+  - Hardened `dedex-dex`, `dedex-container` (`arsc`, `axml`, `aab_proto`, `zip`), `dedex-native`, `dedex-jni`, `dedex-verify`, `dedex-mcp`, `dedex-learn`, `dedex-plugin`, `dedex-cli`, and `dedex-ui` against integer overflows, infinite loops, OOM pre-allocation, path traversal, XML/JS/C/Gradle/Maven/ADB injection, and deceptive read-only writes.
+
 ## v0.1.2 (Floating Search Dialog, Step Debugger, Right Outline, Gradle + Maven & One-Click Rebuild)
 
 - **Floating Search, Replace & Mark Dialog (`dedex-ui`):**

@@ -2035,6 +2035,14 @@ impl DedexApp {
         } else {
             format!("{pkg}/{act}")
         };
+        let valid_comp = !component.is_empty()
+            && component
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '$' | '/'));
+        if !valid_comp {
+            self.status_msg = format!("Refused unsafe ADB component name: '{component}'");
+            return;
+        }
         self.spawn_bg_command(
             &format!("ADB Launch Debug (-D) {component}"),
             &self.adb_path.clone(),
@@ -2085,7 +2093,7 @@ impl DedexApp {
              if ($LASTEXITCODE -ne 0) {{ throw ('Gradle build failed with exit code ' + $LASTEXITCODE) }}; \
              $apk = Get-ChildItem 'app\\build\\outputs\\apk' -Recurse -Filter '*.apk' -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName; \
              if ($apk) {{ \
-                 $signer = Get-ChildItem '..\\dedex_tools\\uber-apk-signer', 'dedex_tools\\uber-apk-signer' -Recurse -Filter '*.jar' -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName; \
+                 $signer = Get-ChildItem '..\\..\\dedex_tools\\uber-apk-signer', '..\\dedex_tools\\uber-apk-signer', 'dedex_tools\\uber-apk-signer' -Recurse -Filter '*.jar' -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName; \
                  if ($signer) {{ New-Item -ItemType Directory -Force -Path '..\\signed','dedex_out\\signed' | Out-Null; & java -jar $signer -a $apk -o '..\\signed'{extra} }} \
                  else {{ Write-Output ('Built APK: ' + $apk) }} \
              }}"
@@ -2989,11 +2997,13 @@ function Download-WithProgress($url, $outPath, $maxPct) { \
                                 .on_hover_text("Generate an overload-safe Frida Java.perform hook")
                                 .clicked()
                             {
+                                let (params, ret_ty) =
+                                    frida::parse_signature_types(&m.data.signature);
                                 gen_frida = Some((
                                     decompiled.java_name.clone(),
                                     m.data.name.clone(),
-                                    Vec::new(),
-                                    "Object".to_string(),
+                                    params,
+                                    ret_ty,
                                 ));
                             }
                             if ui
@@ -3063,7 +3073,8 @@ function Download-WithProgress($url, $outPath, $maxPct) { \
 
         if let Some((cls_name, method_name, params, ret_ty)) = gen_frida {
             let script = frida::generate_frida_java_hook(&cls_name, &method_name, &params, &ret_ty);
-            let title = format!("frida_{method_name}.js");
+            let safe_m = sanitize_frida_filename_part(&method_name);
+            let title = format!("frida_{safe_m}.js");
             self.open_tabs.push(OpenClassTab {
                 descriptor: format!("__frida__:{cls_name}:{method_name}"),
                 short_name: title.clone(),
@@ -3098,19 +3109,21 @@ function Download-WithProgress($url, $outPath, $maxPct) { \
                         decompiled,
                         ..
                     } => {
-                        if recompilable_java.contains(&from) {
-                            *recompilable_java = recompilable_java.replace(&from, &to);
+                        let next_recomp =
+                            replace_identifier_outside_literals(recompilable_java, &from, &to);
+                        if next_recomp != *recompilable_java {
+                            *recompilable_java = next_recomp;
                             updated += 1;
                         }
                         for m in &mut decompiled.methods {
-                            if m.data.code.contains(&from) {
-                                m.data.code = m.data.code.replace(&from, &to);
-                            }
+                            m.data.code =
+                                replace_identifier_outside_literals(&m.data.code, &from, &to);
                         }
                     }
                     EditorTabContent::NativeOrFile { code, .. } => {
-                        if code.contains(&from) {
-                            *code = code.replace(&from, &to);
+                        let next_code = replace_identifier_outside_literals(code, &from, &to);
+                        if next_code != *code {
+                            *code = next_code;
                             updated += 1;
                         }
                     }
@@ -3341,7 +3354,8 @@ function Download-WithProgress($url, $outPath, $maxPct) { \
                 }
                 if let Some((lib, sym)) = native_frida_target {
                     let script = frida::generate_frida_native_hook(&lib, &sym);
-                    let title = format!("frida_{sym}.js");
+                    let safe_sym = sanitize_frida_filename_part(&sym);
+                    let title = format!("frida_{safe_sym}.js");
                     self.open_tabs.push(OpenClassTab {
                         descriptor: format!("__frida_native__:{lib}:{sym}"),
                         short_name: title.clone(),
@@ -3360,6 +3374,34 @@ function Download-WithProgress($url, $outPath, $maxPct) { \
                 }
             }
             RightTab::ManifestAndHybrid => {
+                if !self.resource_id_map.is_empty() {
+                    ui.horizontal(|ui| {
+                        ui.strong(format!(
+                            "Android Resources ({} IDs)",
+                            self.resource_id_map.len()
+                        ));
+                        if ui.small_button("📜 View R.java").clicked() {
+                            let pkg = self
+                                .manifest
+                                .as_ref()
+                                .map(|m| m.package_name.as_str())
+                                .unwrap_or("com.dedex.app");
+                            let r_java = synthesize_r_java(pkg, &self.resource_id_map);
+                            self.open_tabs.push(OpenClassTab {
+                                descriptor: "__r_java__".to_string(),
+                                short_name: "R.java".to_string(),
+                                is_dalvik: false,
+                                content: EditorTabContent::NativeOrFile {
+                                    archive_path: "R.java".to_string(),
+                                    code: r_java,
+                                    is_native_so: false,
+                                },
+                            });
+                            self.active_center_tab = self.open_tabs.len() - 1;
+                        }
+                    });
+                    ui.separator();
+                }
                 ui.strong("Hybrid Frameworks:");
                 if let Some(fl) = &self.hybrid.flutter {
                     ui.label(format!(
@@ -6609,4 +6651,169 @@ fn lift_native_buffer_with_xrefs(
         "// Decompiled {lib_name} ({} functions, ABI: {:?})\n\n{}",
         proj.function_count, elf.abi, proj.source_c
     )
+}
+
+fn sanitize_frida_filename_part(raw: &str) -> String {
+    let mapped = match raw {
+        "<init>" => "init",
+        "<clinit>" => "clinit",
+        other => other,
+    };
+    let cleaned: String = mapped
+        .chars()
+        .map(|c| {
+            if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        "hook".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn synthesize_r_java(pkg: &str, res_map: &HashMap<u32, String>) -> String {
+    let safe_pkg: String = pkg
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let safe_pkg = if safe_pkg.is_empty() {
+        "com.dedex.app"
+    } else {
+        safe_pkg.as_str()
+    };
+    let mut by_type: BTreeMap<String, Vec<(u32, String)>> = BTreeMap::new();
+    for (&id, sym) in res_map {
+        let rest = sym.strip_prefix("R.").unwrap_or(sym);
+        let (ty, key) = rest.split_once('.').unwrap_or(("other", rest));
+        by_type
+            .entry(sanitize_c_identifier(ty))
+            .or_default()
+            .push((id, sanitize_c_identifier(key)));
+    }
+    let mut out = format!("package {safe_pkg};\n\npublic final class R {{\n");
+    for (ty, mut items) in by_type {
+        items.sort_by_key(|(id, _)| *id);
+        out.push_str(&format!("    public static final class {ty} {{\n"));
+        for (id, key) in items {
+            out.push_str(&format!(
+                "        public static final int {key} = 0x{id:08x};\n"
+            ));
+        }
+        out.push_str("    }\n");
+    }
+    out.push_str("}\n");
+    out
+}
+
+fn replace_identifier_outside_literals(src: &str, from: &str, to: &str) -> String {
+    if from.is_empty() || from == to {
+        return src.to_string();
+    }
+    let bytes = src.as_bytes();
+    let from_bytes = from.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0;
+    let mut in_str = false;
+    let mut in_char = false;
+    let mut in_line_comment = false;
+    let mut in_block_comment = false;
+    let mut escaped = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_line_comment {
+            out.push(b as char);
+            if b == b'\n' {
+                in_line_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_block_comment {
+            if b == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                out.push_str("*/");
+                in_block_comment = false;
+                i += 2;
+                continue;
+            }
+            if let Some(ch) = src[i..].chars().next() {
+                out.push(ch);
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+            continue;
+        }
+        if in_str || in_char {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if in_str && b == b'"' {
+                in_str = false;
+            } else if in_char && b == b'\'' {
+                in_char = false;
+            }
+            if let Some(ch) = src[i..].chars().next() {
+                out.push(ch);
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            out.push_str("//");
+            in_line_comment = true;
+            i += 2;
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            out.push_str("/*");
+            in_block_comment = true;
+            i += 2;
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        if b == b'\'' {
+            in_char = true;
+            out.push('\'');
+            i += 1;
+            continue;
+        }
+        if bytes[i..].starts_with(from_bytes) {
+            let prev_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            let after_idx = i + from_bytes.len();
+            let next_ok = after_idx >= bytes.len()
+                || !(bytes[after_idx].is_ascii_alphanumeric() || bytes[after_idx] == b'_');
+            if prev_ok && next_ok {
+                out.push_str(to);
+                i = after_idx;
+                continue;
+            }
+        }
+        if let Some(ch) = src[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
 }

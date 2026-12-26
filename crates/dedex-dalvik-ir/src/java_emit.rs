@@ -99,6 +99,8 @@ struct VarContext {
     ctor_merged: HashMap<SsaId, SsaId>,
     /// Maps `StringBuilder.toString()` destination `SsaId` -> appended argument `SsaId`s.
     sb_chains: HashMap<SsaId, Vec<SsaId>>,
+    /// `StringBuilder` instance IDs whose `<init>` was folded into a `+` chain.
+    sb_folded_builders: HashSet<SsaId>,
 }
 
 fn parse_sig_param_names(signature_header: &str) -> Vec<String> {
@@ -257,6 +259,10 @@ impl VarContext {
                                 | SsaRhs::BinaryLit { .. }
                                 | SsaRhs::Unary { .. }
                                 | SsaRhs::ArrayLength(_)
+                                | SsaRhs::FieldGet { .. }
+                                | SsaRhs::ArrayGet { .. }
+                                | SsaRhs::CheckCast { .. }
+                                | SsaRhs::InstanceOf { .. }
                         ));
                     if is_pure_inline && use_counts.get(dst).copied().unwrap_or(0) <= 2 {
                         inline_rhs.insert(*dst, rhs.clone());
@@ -288,21 +294,23 @@ impl VarContext {
 
         // Detect StringBuilder().append(...)...toString() chains within each block
         let mut sb_chains: HashMap<SsaId, Vec<SsaId>> = HashMap::new();
+        let mut sb_folded_builders: HashSet<SsaId> = HashSet::new();
         for block in &ssa.blocks {
-            let mut active_sb: HashMap<SsaId, Vec<SsaId>> = HashMap::new();
+            // Maps current StringBuilder SSA id -> (root_builder_id, parts, intermediate_dsts_to_skip)
+            let mut active_sb: HashMap<SsaId, (SsaId, Vec<SsaId>, Vec<SsaId>)> = HashMap::new();
             for stmt in &block.stmts {
                 match &stmt.kind {
                     SsaStmtKind::Assign {
                         dst,
                         rhs: SsaRhs::NewInstance(cls),
                     } if cls == "Ljava/lang/StringBuilder;" => {
-                        active_sb.insert(*dst, Vec::new());
+                        active_sb.insert(*dst, (*dst, Vec::new(), vec![*dst]));
                     }
                     SsaStmtKind::InvokeVoid {
                         owner, name, args, ..
                     } if owner == "Ljava/lang/StringBuilder;" && name == "<init>" => {
                         if let Some(&sb) = args.first() {
-                            if let Some(parts) = active_sb.get_mut(&sb) {
+                            if let Some((_, parts, _)) = active_sb.get_mut(&sb) {
                                 if let Some(&init_arg) = args.get(1) {
                                     parts.push(init_arg);
                                 }
@@ -317,11 +325,11 @@ impl VarContext {
                             },
                     } if owner == "Ljava/lang/StringBuilder;" && name == "append" => {
                         if let (Some(&sb), Some(&arg)) = (args.first(), args.get(1)) {
-                            if let Some(mut parts) = active_sb.remove(&sb) {
+                            if let Some((root, mut parts, mut skips)) = active_sb.remove(&sb) {
                                 parts.push(arg);
-                                active_sb.insert(*dst, parts);
-                                active_sb
-                                    .insert(sb, active_sb.get(dst).cloned().unwrap_or_default());
+                                skips.push(*dst);
+                                active_sb.insert(*dst, (root, parts.clone(), skips.clone()));
+                                active_sb.insert(sb, (root, parts, skips));
                             }
                         }
                     }
@@ -333,9 +341,15 @@ impl VarContext {
                             },
                     } if owner == "Ljava/lang/StringBuilder;" && name == "toString" => {
                         if let Some(&sb) = args.first() {
-                            if let Some(parts) = active_sb.get(&sb) {
+                            if let Some((root, parts, skips)) = active_sb.get(&sb) {
                                 if !parts.is_empty() {
                                     sb_chains.insert(*dst, parts.clone());
+                                    sb_folded_builders.insert(*root);
+                                    for s in skips {
+                                        if use_counts.get(s).copied().unwrap_or(0) <= 1 {
+                                            skip_assign.insert(*s);
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -351,6 +365,7 @@ impl VarContext {
             inline_rhs,
             ctor_merged,
             sb_chains,
+            sb_folded_builders,
         }
     }
 
@@ -800,6 +815,14 @@ fn emit_stmt(
             {
                 return;
             }
+            if owner == "Ljava/lang/StringBuilder;"
+                && name == "<init>"
+                && args
+                    .first()
+                    .is_some_and(|sb| ctx.is_some_and(|c| c.sb_folded_builders.contains(sb)))
+            {
+                return;
+            }
             let short_cls = short_desc(owner);
             let call = format_invoke_expr(*kind, &short_cls, name, args, ctx);
             if *kind == InvokeKind::Direct && name == "<init>" {
@@ -1071,15 +1094,81 @@ pub fn resolve_android_resources(java_src: &str, res_map: &HashMap<u32, String>)
     let bytes = java_src.as_bytes();
     let mut i = 0;
     let mut in_str = false;
+    let mut in_char = false;
+    let mut in_line_comment = false;
+    let mut in_block_comment = false;
+    let mut escaped = false;
+
     while i < bytes.len() {
         let b = bytes[i];
-        if b == b'"' && (i == 0 || bytes[i - 1] != b'\\') {
-            in_str = !in_str;
+        if in_line_comment {
+            out.push(b as char);
+            if b == b'\n' {
+                in_line_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_block_comment {
+            if b == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                out.push_str("*/");
+                in_block_comment = false;
+                i += 2;
+                continue;
+            }
+            if let Some(ch) = java_src[i..].chars().next() {
+                out.push(ch);
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+            continue;
+        }
+        if in_str || in_char {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if in_str && b == b'"' {
+                in_str = false;
+            } else if in_char && b == b'\'' {
+                in_char = false;
+            }
+            if let Some(ch) = java_src[i..].chars().next() {
+                out.push(ch);
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+            continue;
+        }
+
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            out.push_str("//");
+            in_line_comment = true;
+            i += 2;
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            out.push_str("/*");
+            in_block_comment = true;
+            i += 2;
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
             out.push('"');
             i += 1;
             continue;
         }
-        if !in_str && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_') {
+        if b == b'\'' {
+            in_char = true;
+            out.push('\'');
+            i += 1;
+            continue;
+        }
+
+        if i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_') {
             // Check 0x7f......
             if bytes[i..].starts_with(b"0x7f") || bytes[i..].starts_with(b"0X7f") {
                 let mut end = i + 2;

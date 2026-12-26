@@ -4,13 +4,14 @@
 use std::io::{self, BufRead, Write};
 use std::path::Path;
 
-use dedex_agent::analyze_billing_and_entitlements;
-use dedex_container::{open_package_entries, LenientZip, PackageBundle};
+use dedex_agent::{analyze_billing_and_entitlements, triage_package};
+use dedex_container::{open_package_entries, LenientZip, PackageBundle, ResourceTable};
 use dedex_core::{detect_file_kind, AndroidFileKind, BudgetConfig, ByteSource};
 use dedex_dalvik_ir::{decode_instructions, decompile_class};
 use dedex_dex::{extract_embedded_dex_slices, DexFile};
 use dedex_hybrid::inspect_hybrid_apk;
 use dedex_jni::resolve_jni_xrefs;
+use dedex_learn::{synthesize_candidate_rules, FailureCorpus};
 use dedex_native::{decompile_native_symbol_with_mode, ElfFile, NativeLiftMode};
 use dedex_verify::{verify_and_heal_method, DalvikMicroEmulator, EmuValue};
 use serde::{Deserialize, Serialize};
@@ -88,7 +89,23 @@ pub fn tool_definitions() -> Value {
                 "required": ["path"]
             }, "annotations": ro_annotations },
             { "name": "dedex_verify_method", "description": "Run 3-stage self-healing & differential verification on a method", "inputSchema": class_schema, "annotations": ro_annotations },
-            { "name": "dedex_analyze_billing", "description": "Analyze APK/DEX subscription, billing, license verification & entitlement mechanisms with controlled sandbox testing", "inputSchema": path_schema, "annotations": ro_annotations }
+            { "name": "dedex_analyze_billing", "description": "Analyze APK/DEX subscription, billing, license verification & entitlement mechanisms with controlled sandbox testing", "inputSchema": path_schema, "annotations": ro_annotations },
+            { "name": "dedex_decode_arsc", "description": "Decode standard, sparse, and OFFSET16 compact resources.arsc tables", "inputSchema": path_schema, "annotations": ro_annotations },
+            { "name": "dedex_inspect_hybrid", "description": "Inspect Flutter, React Native Hermes, Unity IL2CPP, and Xamarin/.NET runtimes", "inputSchema": path_schema, "annotations": ro_annotations },
+            { "name": "dedex_agent_scan", "description": "Run DeDex autonomous OWASP MASVS / MITRE Mobile / native CVE triage scan", "inputSchema": path_schema, "annotations": ro_annotations },
+            { "name": "dedex_learn_rules", "description": "Synthesize deterministic IR rewrite rules from a DeDex failure corpus", "inputSchema": {
+                "type": "object",
+                "properties": { "corpus_path": { "type": "string", "description": "Optional path to corpus JSON" } }
+            }, "annotations": ro_annotations },
+            { "name": "dedex_find_xrefs", "description": "Find cross-references (callers, field accesses, string literals, type usages) across DEX slices", "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Path to APK/DEX file" },
+                    "query": { "type": "string", "description": "Method, field, class, or string substring" },
+                    "limit": { "type": "integer", "description": "Maximum hits (default 100)" }
+                },
+                "required": ["path", "query"]
+            }, "annotations": ro_annotations }
         ]
     })
 }
@@ -100,6 +117,17 @@ pub fn run_stdio_server() -> io::Result<()> {
 
     for line in stdin.lock().lines() {
         let line = line?;
+        if line.len() > 16 * 1024 * 1024 {
+            let err_resp = json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": { "code": -32600, "message": "Request exceeds 16 MiB limit" }
+            });
+            let serialized = serde_json::to_string(&err_resp).unwrap_or_default();
+            writeln!(stdout, "{serialized}")?;
+            stdout.flush()?;
+            continue;
+        }
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -229,7 +257,21 @@ fn load_mcp_bundle(
     }
 }
 
-fn dispatch_tool(name: &str, args: &Value) -> Result<Value, String> {
+/// Dispatches a single DeDex MCP tool call by name and JSON arguments.
+pub fn dispatch_tool(name: &str, args: &Value) -> Result<Value, String> {
+    if name == "dedex_learn_rules" {
+        let corpus = args
+            .get("corpus_path")
+            .and_then(Value::as_str)
+            .and_then(|p| FailureCorpus::load(Path::new(p)).ok())
+            .unwrap_or_default();
+        let rules = synthesize_candidate_rules(&corpus);
+        return Ok(json!({
+            "corpus_entries": corpus.entries.len(),
+            "rules_count": rules.len(),
+            "rules": rules,
+        }));
+    }
     let path = args
         .get("path")
         .and_then(Value::as_str)
@@ -413,6 +455,125 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value, String> {
                 analyze_billing_and_entitlements(bundle.manifest.as_ref(), &dex_refs, &budget);
             Ok(json!(report))
         }
+        "dedex_decode_arsc" => {
+            let zip = LenientZip::parse(bytes).map_err(|e| e.to_string())?;
+            let entry = zip
+                .find_entry("resources.arsc")
+                .ok_or_else(|| "resources.arsc not found in package".to_string())?;
+            let raw = zip.read_entry(entry, &budget).map_err(|e| e.to_string())?;
+            let table = ResourceTable::parse(&raw).map_err(|e| e.to_string())?;
+            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(500) as usize;
+            let entries: Vec<_> = table.entries.values().take(limit).cloned().collect();
+            Ok(json!({
+                "total_entries": table.entries.len(),
+                "entries": entries,
+            }))
+        }
+        "dedex_inspect_hybrid" => {
+            let zip = LenientZip::parse(bytes).map_err(|e| e.to_string())?;
+            let hybrid = inspect_hybrid_apk(&zip, &budget);
+            Ok(json!(hybrid))
+        }
+        "dedex_agent_scan" => {
+            // Keep dedex_agent_scan strictly read-only (readOnlyHint: true)
+            let report = triage_package(Path::new(path), None).map_err(|e| e.to_string())?;
+            Ok(json!(report))
+        }
+        "dedex_find_xrefs" => {
+            let bundle = load_mcp_bundle(bytes, path, &budget)?;
+            let query = args
+                .get("query")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if query.is_empty() {
+                return Err("missing required argument: query".to_string());
+            }
+            let max_hits = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(100)
+                .min(500) as usize;
+            let mut hits = Vec::new();
+            for db in &bundle.dex_buffers {
+                let Ok(dex) = DexFile::parse(db) else {
+                    continue;
+                };
+                for c_idx in 0..dex.class_count() {
+                    let Ok(outline) = dex.class_outline(c_idx) else {
+                        continue;
+                    };
+                    for m in outline
+                        .direct_methods
+                        .iter()
+                        .chain(outline.virtual_methods.iter())
+                    {
+                        if m.code_off == 0 {
+                            continue;
+                        }
+                        let (Ok(mref), Ok(code)) =
+                            (dex.method_ref(m.method_idx), dex.code_item(m.code_off))
+                        else {
+                            continue;
+                        };
+                        for insn in dedex_dalvik_ir::decode_instructions(&code.insns, 4096) {
+                            let detail = match &insn.kind {
+                                dedex_dalvik_ir::InsnKind::Invoke { method_idx, .. } => dex
+                                    .method_ref(*method_idx)
+                                    .ok()
+                                    .filter(|t| {
+                                        t.name.contains(query) || t.class_desc.contains(query)
+                                    })
+                                    .map(|t| format!("calls {}->{}", t.class_desc, t.name)),
+                                dedex_dalvik_ir::InsnKind::InstanceGet { field_idx, .. }
+                                | dedex_dalvik_ir::InsnKind::InstancePut { field_idx, .. }
+                                | dedex_dalvik_ir::InsnKind::StaticGet { field_idx, .. }
+                                | dedex_dalvik_ir::InsnKind::StaticPut { field_idx, .. } => dex
+                                    .field_ref(*field_idx)
+                                    .ok()
+                                    .filter(|f| {
+                                        f.name.contains(query) || f.class_desc.contains(query)
+                                    })
+                                    .map(|f| format!("field {}->{}", f.class_desc, f.name)),
+                                dedex_dalvik_ir::InsnKind::ConstString { string_idx, .. } => dex
+                                    .string(*string_idx)
+                                    .ok()
+                                    .filter(|s| s.contains(query))
+                                    .map(|s| {
+                                        format!(
+                                            "string \"{}\"",
+                                            s.chars().take(48).collect::<String>()
+                                        )
+                                    }),
+                                dedex_dalvik_ir::InsnKind::ConstClass { type_idx, .. }
+                                | dedex_dalvik_ir::InsnKind::CheckCast { type_idx, .. }
+                                | dedex_dalvik_ir::InsnKind::NewInstance { type_idx, .. }
+                                | dedex_dalvik_ir::InsnKind::InstanceOf { type_idx, .. } => dex
+                                    .type_desc(*type_idx)
+                                    .ok()
+                                    .filter(|d| d.contains(query))
+                                    .map(|d| format!("type {d}")),
+                                _ => None,
+                            };
+                            if let Some(d) = detail {
+                                hits.push(json!({
+                                    "caller_class": outline.descriptor,
+                                    "caller_method": mref.name,
+                                    "offset": insn.offset,
+                                    "detail": d,
+                                }));
+                                if hits.len() >= max_hits {
+                                    return Ok(
+                                        json!({ "query": query, "count": hits.len(), "hits": hits }),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(json!({ "query": query, "count": hits.len(), "hits": hits }))
+        }
         _ => Err(format!("unknown tool: {name}")),
     }
 }
@@ -428,7 +589,7 @@ mod tests {
         assert!(init.get("result").is_some());
         let list = handle_request(json!(2), "tools/list", &Value::Null);
         let tools = list["result"]["tools"].as_array().expect("tools array");
-        assert_eq!(tools.len(), 9);
+        assert_eq!(tools.len(), 14);
         for tool in tools {
             let ann = tool["annotations"].as_object().expect("annotations object");
             assert_eq!(ann.get("readOnlyHint").and_then(Value::as_bool), Some(true));
@@ -467,6 +628,7 @@ mod tests {
             "dedex_emulate_decrypt",
             "dedex_verify_method",
             "dedex_analyze_billing",
+            "dedex_find_xrefs",
         ] {
             let params = json!({
                 "name": tool_name,

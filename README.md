@@ -1,10 +1,10 @@
 <h1><img src="images/icon.png" alt="DeDex Icon" height="32" align="absmiddle" /> DeDex — Pure-Rust, Zero-Config, Self-Healing Android Decompiler</h1>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/RELEASE-V0.1.0-brightgreen?style=for-the-badge" alt="Release v0.1.0" />
+  <img src="https://img.shields.io/badge/RELEASE-V0.1.3-brightgreen?style=for-the-badge" alt="Release v0.1.3" />
   <img src="https://img.shields.io/badge/CRATES-14%20IMPLEMENTED-blue?style=for-the-badge" alt="14 Crates" />
-  <img src="https://img.shields.io/badge/CLI%20COMMANDS-13%20COMMANDS-orange?style=for-the-badge" alt="13 CLI Commands" />
-  <img src="https://img.shields.io/badge/MCP%20TOOLS-9%20TOOLS-purple?style=for-the-badge" alt="9 MCP Tools" />
+  <img src="https://img.shields.io/badge/CLI%20COMMANDS-14%20COMMANDS-orange?style=for-the-badge" alt="14 CLI Commands" />
+  <img src="https://img.shields.io/badge/MCP%20TOOLS-14%20TOOLS-purple?style=for-the-badge" alt="14 MCP Tools" />
   <br />
   <img src="https://img.shields.io/badge/TESTS-43%20PASSING%20100%25-brightgreen?style=for-the-badge" alt="43 Tests Passing" />
   <img src="https://img.shields.io/badge/CLIPPY-0%20WARNINGS-brightgreen?style=for-the-badge" alt="0 Warnings" />
