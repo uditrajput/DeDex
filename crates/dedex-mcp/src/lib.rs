@@ -368,7 +368,14 @@ pub fn dispatch_tool(name: &str, args: &Value) -> Result<Value, String> {
                 if let Ok(dex) = DexFile::parse(raw) {
                     for i in 0..dex.class_count() {
                         if let Ok(outline) = dex.class_outline(i) {
-                            if outline.descriptor.contains(class_filter) {
+                            let java_name = outline
+                                .descriptor
+                                .trim_start_matches('L')
+                                .trim_end_matches(';')
+                                .replace('/', ".");
+                            if outline.descriptor.contains(class_filter)
+                                || java_name.contains(class_filter)
+                            {
                                 let mut cls = decompile_class(&dex, &outline, &budget);
                                 if let Some(mf) = method_filter {
                                     cls.methods.retain(|m| m.data.name.contains(mf));
@@ -419,7 +426,12 @@ pub fn dispatch_tool(name: &str, args: &Value) -> Result<Value, String> {
             let mode = match args.get("mode").and_then(Value::as_str) {
                 Some("fast") => NativeLiftMode::Fast,
                 Some("deep") => NativeLiftMode::Deep,
-                _ => NativeLiftMode::AutoCascade,
+                Some("auto") | None => NativeLiftMode::AutoCascade,
+                Some(other) => {
+                    return Err(format!(
+                        "invalid mode '{other}' (expected 'fast', 'deep', or 'auto')"
+                    ));
+                }
             };
             let bundle = load_mcp_bundle(bytes, path, &budget)?;
             let mut results = Vec::new();

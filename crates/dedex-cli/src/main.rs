@@ -520,9 +520,24 @@ fn cmd_learn(subcmd: &str, apply: bool, as_json: bool) -> ExitCode {
                 results.push(res);
             }
             if apply {
-                let _ = std::fs::create_dir_all(".dedex");
-                if let Ok(rules_json) = serde_json::to_string_pretty(&rules) {
-                    let _ = std::fs::write(".dedex/promoted_rules.json", rules_json);
+                if std::fs::symlink_metadata(".dedex").is_ok_and(|m| m.file_type().is_symlink()) {
+                    eprintln!("Refusing to write through symlink '.dedex'");
+                    return ExitCode::from(1);
+                }
+                if let Err(e) = std::fs::create_dir_all(".dedex") {
+                    eprintln!("Failed to create .dedex directory: {e}");
+                    return ExitCode::from(1);
+                }
+                let rules_json = match serde_json::to_string_pretty(&rules) {
+                    Ok(j) => j,
+                    Err(e) => {
+                        eprintln!("Failed to serialize promoted rules: {e}");
+                        return ExitCode::from(1);
+                    }
+                };
+                if let Err(e) = std::fs::write(".dedex/promoted_rules.json", rules_json) {
+                    eprintln!("Failed to write .dedex/promoted_rules.json: {e}");
+                    return ExitCode::from(1);
                 }
             }
             if as_json {
@@ -1028,19 +1043,30 @@ fn cmd_decomp(
         let mut written = 0usize;
         for cls in &classes {
             let rel = format!("{}.java", cls.java_name.replace('.', "/"));
-            if let Ok(dest) = dedex_core::sanitize_export_path(root, &rel) {
-                if let Some(parent) = dest.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                let mut src = format!("// Class: {}\n", cls.java_name);
-                for m in &cls.methods {
-                    src.push_str(&format!(
-                        "// Tier: {:?} | Verification: {:?}\n{}\n",
-                        m.tier_used, m.verification_status, m.data.code
-                    ));
-                }
-                if std::fs::write(&dest, src).is_ok() {
+            match dedex_core::sanitize_export_path(root, &rel) {
+                Ok(dest) => {
+                    if let Some(parent) = dest.parent() {
+                        if let Err(e) = std::fs::create_dir_all(parent) {
+                            eprintln!("Failed to create {}: {e}", parent.display());
+                            return ExitCode::from(1);
+                        }
+                    }
+                    let mut src = format!("// Class: {}\n", cls.java_name);
+                    for m in &cls.methods {
+                        src.push_str(&format!(
+                            "// Tier: {:?} | Verification: {:?}\n{}\n",
+                            m.tier_used, m.verification_status, m.data.code
+                        ));
+                    }
+                    if let Err(e) = std::fs::write(&dest, src) {
+                        eprintln!("Failed to write {}: {e}", dest.display());
+                        return ExitCode::from(1);
+                    }
                     written += 1;
+                }
+                Err(e) => {
+                    eprintln!("Unsafe export path '{rel}': {e}");
+                    return ExitCode::from(1);
                 }
             }
         }

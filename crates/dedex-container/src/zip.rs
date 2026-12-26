@@ -1,6 +1,8 @@
 //! Lenient, zero-copy ZIP/APK/AAB/XAPK/APEX reader with zip-bomb protection.
 
 use std::io::Read;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use dedex_core::{BudgetConfig, DedexError, Result};
 use flate2::read::DeflateDecoder;
@@ -58,6 +60,7 @@ pub struct LenientZip<'a> {
     cd_offset: usize,
     cd_size: usize,
     entries: Vec<ZipEntry>,
+    total_decompressed: Arc<AtomicU64>,
 }
 
 impl<'a> LenientZip<'a> {
@@ -133,6 +136,7 @@ impl<'a> LenientZip<'a> {
             cd_offset,
             cd_size,
             entries,
+            total_decompressed: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -229,8 +233,9 @@ impl<'a> LenientZip<'a> {
         }
         let compressed = &self.data[data_start..data_end];
         let limit = budget.max_entry_uncompressed_bytes;
+        let total_limit = budget.max_total_uncompressed_bytes;
 
-        match entry.method {
+        let out = match entry.method {
             CompressionMethod::Stored => {
                 if (compressed.len() as u64) > limit {
                     return Err(DedexError::Decompression(format!(
@@ -238,7 +243,7 @@ impl<'a> LenientZip<'a> {
                         entry.name
                     )));
                 }
-                Ok(compressed.to_vec())
+                compressed.to_vec()
             }
             CompressionMethod::Deflated => {
                 let decoder = DeflateDecoder::new(compressed);
@@ -253,13 +258,26 @@ impl<'a> LenientZip<'a> {
                         entry.name
                     )));
                 }
-                Ok(out)
+                out
             }
-            CompressionMethod::Other(m) => Err(DedexError::UnsupportedVersion {
-                format: "ZIP compression method",
-                version: m.to_string(),
-            }),
+            CompressionMethod::Other(m) => {
+                return Err(DedexError::UnsupportedVersion {
+                    format: "ZIP compression method",
+                    version: m.to_string(),
+                });
+            }
+        };
+
+        let new_total = self
+            .total_decompressed
+            .fetch_add(out.len() as u64, Ordering::Relaxed)
+            .saturating_add(out.len() as u64);
+        if new_total > total_limit {
+            return Err(DedexError::Decompression(format!(
+                "zip-bomb guard: archive exceeded max total uncompressed limit ({total_limit} bytes)"
+            )));
         }
+        Ok(out)
     }
 }
 

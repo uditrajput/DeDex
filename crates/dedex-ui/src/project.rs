@@ -838,6 +838,14 @@ pub fn export_gradle_project(
         out_root.join("settings.gradle"),
         "rootProject.name = \"DeDexExport\"\ninclude(\":app\")\n",
     )?;
+    fs::write(
+        out_root.join("build.gradle"),
+        "plugins {\n    id 'com.android.application' version '8.2.2' apply false\n}\n",
+    )?;
+    fs::write(
+        out_root.join("gradle.properties"),
+        "org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8\nandroid.useAndroidX=true\n",
+    )?;
 
     let (exported, _) =
         export_dex_classes(&java_dir, None, dex_buffers, 200, budget, None, |_, _| {})?;

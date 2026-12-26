@@ -210,6 +210,7 @@ pub fn lift_to_ssa_with_params(
 
     let mut ssa_blocks = Vec::with_capacity(cfg.blocks.len());
 
+    let mut pending_loop_phis: Vec<(usize, u16, SsaId, SsaId)> = Vec::new();
     for block in &cfg.blocks {
         let mut stmts = Vec::new();
         let mut reg_map: HashMap<u16, SsaId> = HashMap::new();
@@ -265,7 +266,23 @@ pub fn lift_to_ssa_with_params(
                 })
                 .collect();
             if ready_preds.len() == 1 {
-                reg_map = ready_preds[0].1.clone();
+                let has_back_edge = preds[block.id].iter().any(|&pid| pid >= block.id);
+                if has_back_edge {
+                    let (ready_pid, pmap) = ready_preds[0];
+                    for (&r, &first_sid) in pmap {
+                        let d = alloc_var(r, &mut reg_map, &mut next_id);
+                        stmts.push(SsaStmt {
+                            offset: block.start_offset,
+                            kind: SsaStmtKind::Assign {
+                                dst: d,
+                                rhs: SsaRhs::Phi(vec![(ready_pid, first_sid)]),
+                            },
+                        });
+                        pending_loop_phis.push((block.id, r, d, first_sid));
+                    }
+                } else {
+                    reg_map = ready_preds[0].1.clone();
+                }
             } else if ready_preds.len() > 1 {
                 let mut all_regs: BTreeMap<u16, Vec<(usize, SsaId)>> = BTreeMap::new();
                 for &(pid, pmap) in &ready_preds {
@@ -763,6 +780,43 @@ pub fn lift_to_ssa_with_params(
             stmts,
             succs: block.succs.clone(),
         });
+    }
+
+    // Backfill loop-header Phi incoming edges from back-edge predecessors
+    for (bid, reg, phi_dst, first_sid) in pending_loop_phis {
+        let mut back_edges = Vec::new();
+        for &pid in &preds[bid] {
+            if pid >= bid {
+                if let Some(Some(pmap)) = exit_maps.get(pid) {
+                    if let Some(&sid) = pmap.get(&reg) {
+                        back_edges.push((pid, sid));
+                    }
+                }
+            }
+        }
+        if let Some(blk) = ssa_blocks.iter_mut().find(|b| b.id == bid) {
+            for stmt in &mut blk.stmts {
+                if let SsaStmtKind::Assign {
+                    dst,
+                    rhs: SsaRhs::Phi(incoming),
+                } = &mut stmt.kind
+                {
+                    if *dst == phi_dst {
+                        incoming.extend(back_edges);
+                        let all_same = incoming
+                            .iter()
+                            .all(|&(_, id)| id == first_sid || id == phi_dst);
+                        if all_same {
+                            stmt.kind = SsaStmtKind::Assign {
+                                dst: phi_dst,
+                                rhs: SsaRhs::Var(first_sid),
+                            };
+                        }
+                        break;
+                    }
+                }
+            }
+        }
     }
 
     SsaMethod {

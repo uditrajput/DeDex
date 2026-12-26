@@ -50,8 +50,9 @@ pub fn parse_dotnet_assembly(data: &[u8]) -> Result<DotNetAssemblyInfo> {
         .to_string();
 
     let mut stream_names = Vec::new();
-    let hdr_off = ver_start.saturating_add((ver_len + 3) & !3);
-    if hdr_off + 4 <= data.len() {
+    let aligned_ver = ver_len.checked_add(3).map(|v| v & !3).unwrap_or(ver_len);
+    let hdr_off = ver_start.saturating_add(aligned_ver);
+    if hdr_off.checked_add(4).is_some_and(|e| e <= data.len()) {
         let stream_count = u16::from_le_bytes([data[hdr_off + 2], data[hdr_off + 3]]) as usize;
         let mut cur = hdr_off + 4;
         for _ in 0..stream_count.min(32) {

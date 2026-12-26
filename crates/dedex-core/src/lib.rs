@@ -78,4 +78,12 @@ mod tests {
         assert_eq!(idx.search("crypto", 10).len(), 1);
         assert_eq!(idx.fuzzy_search("cmgr", 10).len(), 1);
     }
+
+    #[test]
+    fn test_type_descriptor_rejects_excessive_array_depth() {
+        let valid = format!("{}I", "[".repeat(4));
+        assert!(TypeDescriptor::parse(&valid).is_some());
+        let too_deep = format!("{}I", "[".repeat(300));
+        assert!(TypeDescriptor::parse(&too_deep).is_none());
+    }
 }

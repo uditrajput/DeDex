@@ -45,13 +45,27 @@ impl StringPool {
         }
 
         let is_utf8 = (flags & UTF8_FLAG) != 0;
-        let offsets_base = chunk_start + header_size;
-        let strings_base = chunk_start + strings_start;
+        let Some(offsets_base) = chunk_start.checked_add(header_size) else {
+            return Err(DedexError::BoundsExceeded {
+                context: "ResStringPool offsets_base",
+                offset: chunk_start,
+                needed: header_size,
+            });
+        };
+        let Some(strings_base) = chunk_start.checked_add(strings_start) else {
+            return Err(DedexError::BoundsExceeded {
+                context: "ResStringPool strings_base",
+                offset: chunk_start,
+                needed: strings_start,
+            });
+        };
         let mut strings = Vec::with_capacity(string_count.min(131_072));
 
         for i in 0..string_count {
-            let off_pos = offsets_base + i * 4;
-            if off_pos + 4 > chunk_end {
+            let Some(off_pos) = i.checked_mul(4).and_then(|d| offsets_base.checked_add(d)) else {
+                break;
+            };
+            if off_pos.checked_add(4).is_none_or(|e| e > chunk_end) {
                 break;
             }
             let rel_off = read_u32_le(data, off_pos)? as usize;

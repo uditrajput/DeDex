@@ -2037,7 +2037,14 @@ impl DedexApp {
         let pkg = mf.package_name.clone();
         let act = mf
             .activities
-            .first()
+            .iter()
+            .find(|a| a.contains("Main") || a.contains("Launcher"))
+            .or_else(|| {
+                mf.activities
+                    .iter()
+                    .find(|a| mf.exported_components.contains(a))
+            })
+            .or_else(|| mf.activities.first())
             .cloned()
             .unwrap_or_else(|| format!("{pkg}.MainActivity"));
         let component = if act.starts_with('.') {
@@ -3093,20 +3100,26 @@ function Download-WithProgress($url, $outPath, $maxPct) { \
         }
 
         if let Some((cls_name, method_name, params, ret_ty)) = gen_frida {
-            let script = frida::generate_frida_java_hook(&cls_name, &method_name, &params, &ret_ty);
-            let safe_m = sanitize_frida_filename_part(&method_name);
-            let title = format!("frida_{safe_m}.js");
-            self.open_tabs.push(OpenClassTab {
-                descriptor: format!("__frida__:{cls_name}:{method_name}"),
-                short_name: title.clone(),
-                is_dalvik: false,
-                content: EditorTabContent::NativeOrFile {
-                    archive_path: title,
-                    code: script,
-                    is_native_so: false,
-                },
-            });
-            self.active_center_tab = self.open_tabs.len() - 1;
+            let desc = format!("__frida__:{cls_name}:{method_name}");
+            if let Some(pos) = self.open_tabs.iter().position(|t| t.descriptor == desc) {
+                self.active_center_tab = pos;
+            } else {
+                let script =
+                    frida::generate_frida_java_hook(&cls_name, &method_name, &params, &ret_ty);
+                let safe_m = sanitize_frida_filename_part(&method_name);
+                let title = format!("frida_{safe_m}.js");
+                self.open_tabs.push(OpenClassTab {
+                    descriptor: desc,
+                    short_name: title.clone(),
+                    is_dalvik: false,
+                    content: EditorTabContent::NativeOrFile {
+                        archive_path: title,
+                        code: script,
+                        is_native_so: false,
+                    },
+                });
+                self.active_center_tab = self.open_tabs.len() - 1;
+            }
             self.status_msg = format!("Generated Frida hook for {cls_name}.{method_name}");
         }
         if let Some(q) = find_usages {
@@ -3374,20 +3387,25 @@ function Download-WithProgress($url, $outPath, $maxPct) { \
                     });
                 }
                 if let Some((lib, sym)) = native_frida_target {
-                    let script = frida::generate_frida_native_hook(&lib, &sym);
-                    let safe_sym = sanitize_frida_filename_part(&sym);
-                    let title = format!("frida_{safe_sym}.js");
-                    self.open_tabs.push(OpenClassTab {
-                        descriptor: format!("__frida_native__:{lib}:{sym}"),
-                        short_name: title.clone(),
-                        is_dalvik: false,
-                        content: EditorTabContent::NativeOrFile {
-                            archive_path: title,
-                            code: script,
-                            is_native_so: false,
-                        },
-                    });
-                    self.active_center_tab = self.open_tabs.len() - 1;
+                    let desc = format!("__frida_native__:{lib}:{sym}");
+                    if let Some(pos) = self.open_tabs.iter().position(|t| t.descriptor == desc) {
+                        self.active_center_tab = pos;
+                    } else {
+                        let script = frida::generate_frida_native_hook(&lib, &sym);
+                        let safe_sym = sanitize_frida_filename_part(&sym);
+                        let title = format!("frida_{safe_sym}.js");
+                        self.open_tabs.push(OpenClassTab {
+                            descriptor: desc,
+                            short_name: title.clone(),
+                            is_dalvik: false,
+                            content: EditorTabContent::NativeOrFile {
+                                archive_path: title,
+                                code: script,
+                                is_native_so: false,
+                            },
+                        });
+                        self.active_center_tab = self.open_tabs.len() - 1;
+                    }
                     self.status_msg = format!("Generated native Frida hook for {lib}!{sym}");
                 }
                 if let Some(cls_desc) = jump_target {
@@ -3402,23 +3420,31 @@ function Download-WithProgress($url, $outPath, $maxPct) { \
                             self.resource_id_map.len()
                         ));
                         if ui.small_button("📜 View R.java").clicked() {
-                            let pkg = self
-                                .manifest
-                                .as_ref()
-                                .map(|m| m.package_name.as_str())
-                                .unwrap_or("com.dedex.app");
-                            let r_java = synthesize_r_java(pkg, &self.resource_id_map);
-                            self.open_tabs.push(OpenClassTab {
-                                descriptor: "__r_java__".to_string(),
-                                short_name: "R.java".to_string(),
-                                is_dalvik: false,
-                                content: EditorTabContent::NativeOrFile {
-                                    archive_path: "R.java".to_string(),
-                                    code: r_java,
-                                    is_native_so: false,
-                                },
-                            });
-                            self.active_center_tab = self.open_tabs.len() - 1;
+                            if let Some(pos) = self
+                                .open_tabs
+                                .iter()
+                                .position(|t| t.descriptor == "__r_java__")
+                            {
+                                self.active_center_tab = pos;
+                            } else {
+                                let pkg = self
+                                    .manifest
+                                    .as_ref()
+                                    .map(|m| m.package_name.as_str())
+                                    .unwrap_or("com.dedex.app");
+                                let r_java = synthesize_r_java(pkg, &self.resource_id_map);
+                                self.open_tabs.push(OpenClassTab {
+                                    descriptor: "__r_java__".to_string(),
+                                    short_name: "R.java".to_string(),
+                                    is_dalvik: false,
+                                    content: EditorTabContent::NativeOrFile {
+                                        archive_path: "R.java".to_string(),
+                                        code: r_java,
+                                        is_native_so: false,
+                                    },
+                                });
+                                self.active_center_tab = self.open_tabs.len() - 1;
+                            }
                         }
                     });
                     ui.separator();

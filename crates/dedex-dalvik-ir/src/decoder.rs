@@ -240,7 +240,7 @@ pub fn decode_instructions(insns: &[u16], max_insns: usize) -> Vec<DecodedInsn> 
                     let elem_w = insns.get(pc + 1).copied().unwrap_or(1) as usize;
                     let size = insns.get(pc + 2).copied().unwrap_or(0) as usize
                         | ((insns.get(pc + 3).copied().unwrap_or(0) as usize) << 16);
-                    4 + (size * elem_w).div_ceil(2)
+                    4usize.saturating_add(size.saturating_mul(elem_w).div_ceil(2))
                 }
                 _ => 1,
             };

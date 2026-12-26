@@ -51,7 +51,9 @@ pub fn parse_il2cpp_metadata(data: &[u8]) -> Result<Il2CppMetadataInfo> {
 
     let mut sample_strings = Vec::new();
     let literal_count = string_literal_size / 8;
-    if string_literal_off + string_literal_size <= data.len()
+    if string_literal_off
+        .checked_add(string_literal_size)
+        .is_some_and(|e| e <= data.len())
         && string_literal_data_off < data.len()
         && literal_count > 0
     {

@@ -203,10 +203,21 @@ pub fn emit_recompilable_java_unit(
             let f_ty = TypeDescriptor::parse(&fref.type_desc)
                 .map(|t| t.to_java_name().replace('$', "."))
                 .unwrap_or_else(|| "Object".to_string());
+            let safe_fname = match fref.name.as_str() {
+                "abstract" | "assert" | "boolean" | "break" | "byte" | "case" | "catch"
+                | "char" | "class" | "const" | "continue" | "default" | "do" | "double"
+                | "else" | "enum" | "extends" | "final" | "finally" | "float" | "for" | "goto"
+                | "if" | "implements" | "import" | "instanceof" | "int" | "interface" | "long"
+                | "native" | "new" | "package" | "private" | "protected" | "public" | "return"
+                | "short" | "static" | "strictfp" | "super" | "switch" | "synchronized"
+                | "this" | "throw" | "throws" | "transient" | "try" | "void" | "volatile"
+                | "while" | "true" | "false" | "null" => format!("_{}", fref.name),
+                _ => fref.name.clone(),
+            };
             if f_mods.is_empty() {
-                out.push_str(&format!("    {f_ty} {};\n", fref.name));
+                out.push_str(&format!("    {f_ty} {safe_fname};\n"));
             } else {
-                out.push_str(&format!("    {f_mods} {f_ty} {};\n", fref.name));
+                out.push_str(&format!("    {f_mods} {f_ty} {safe_fname};\n"));
             }
         }
     }
